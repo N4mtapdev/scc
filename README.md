@@ -180,6 +180,26 @@ scc page.html --keep-license --no-blank
 | `--lang <js\|css\|scss\|html>` | Chỉ định ngôn ngữ thay vì tự nhận diện |
 | `--keep-license` | Giữ `/*! */`, `@license`, `@preserve` |
 | `--no-blank` | Xóa mọi dòng trống |
+| `--preserve <mẫu>` | Giữ comment chứa mẫu (ví dụ `TODO`, hoặc `/regex/i`), lặp lại được |
+| `--ignore <mẫu>` | Bỏ qua file/thư mục theo kiểu `.gitignore`, lặp lại được |
+| `--no-gitignore` | Không đọc `.gitignore` (vẫn đọc `.sccignore`) |
+| `--preset <tên>` | `safe`, `balanced`, `aggressive`, `minimal` |
+| `--check` | Chỉ kiểm tra, không sửa; mã thoát 3 nếu còn comment |
+| `--sessions` | Liệt kê các phiên chạy gần đây (kèm `--json`) |
+| `--restore [mã\|last]` | Khôi phục từ một phiên, bỏ qua file đã sửa sau khi xử lý (`--force` để ghi đè) |
+| `--resume` | Tiếp tục lần chạy dở dang gần nhất |
+| `--stdin`, `-` | Đọc từ stdin, ghi ra stdout (dùng `--lang` hoặc `--filename`) |
+| `--stdout` | In kết quả ra stdout (một file), kể cả khi cấu hình là ghi đè |
+| `--json` | Xuất báo cáo JSON, không hiện giao diện |
+| `-q`, `--quiet` | Không in báo cáo, chỉ in lỗi |
+| `--safe-threshold <n>` | Số cảnh báo tối đa mỗi file khi dùng `--safe` (mặc định 0) |
+| `--shrink-warn <0-1>` | Cảnh báo khi file mất quá tỉ lệ này (mặc định 0.9) |
+| `--preserve-lines` | Giữ nguyên số dòng (comment thành dòng trống) |
+| `--preserve-columns` | Giữ vị trí cột (comment thành khoảng trắng) |
+| `--safe` | Bỏ qua file có cảnh báo (comment, chuỗi, template không đóng, nghi JSX) |
+| `--force` | Vẫn xử lý file bị đánh giá không an toàn |
+| `--no-verify` | Tắt kiểm tra cú pháp sau khi xóa |
+| `--verify-full` | Kiểm tra cả file ESM (import/export), chậm hơn |
 | `--dry-run` | Chạy thử, không ghi file nào |
 | `--max-mb <n>` | Bỏ qua file lớn hơn n MB (0 = không giới hạn) |
 | `--doctor` | Kiểm tra môi trường |
@@ -191,6 +211,110 @@ scc page.html --keep-license --no-blank
 - Một file hoặc URL: in ra màn hình (stdout).
 - Nhiều file hoặc thư mục: tạo file mới `ten.clean.ext` bên cạnh file gốc.
 - Chế độ dòng lệnh **không đọc** chế độ xuất đã lưu trong menu, để tránh ghi đè file ngoài ý muốn.
+
+## An toàn khi xóa comment
+
+SCC ưu tiên không làm hỏng code:
+
+- **Từ chối ghi** khi comment `/*` không đóng (sẽ xóa đến hết file) hoặc khi code `.js` hợp lệ trước đó lại lỗi cú pháp sau khi xóa. Dùng `--force` nếu bạn chắc chắn.
+- **Cảnh báo** khi gặp chuỗi, template, comment HTML không đóng, hoặc comment chứa thẻ đóng (hay gặp khi JSX bị nhận nhầm). Bật `--safe` để bỏ qua luôn các file này.
+- **Từ chối file nhị phân và file không phải UTF-8** (UTF-16, Latin-1) thay vì làm hỏng nội dung.
+- **Ghi file nguyên tử:** ghi ra file tạm rồi đổi tên, nên không bao giờ có file ghi dở, kể cả khi hủy giữa chừng hoặc mất điện.
+- **Giữ nguyên** kiểu xuống dòng (CRLF/LF) và BOM. Dùng `--preserve-lines` hoặc `--preserve-columns` khi cần số dòng và cột không đổi (stack trace, source map).
+
+**Mã thoát:** `0` thành công · `1` có lỗi · `2` có file bị bỏ qua vì không an toàn · `3` còn comment (chỉ với `--check`). Khi nhiều trạng thái cùng xảy ra, ưu tiên 1 > 2 > 3.
+
+**Giới hạn đã biết:** văn bản JSX chứa `//` có thể bị nhận nhầm là comment (SCC cảnh báo), và `<!-- -->` nằm trong giá trị thuộc tính HTML sẽ bị xóa. Xem `ROADMAP.md` để biết hiện trạng và kế hoạch.
+
+## Khôi phục và tiếp tục
+
+Mỗi lần xử lý (không phải chạy thử hay `--check`) được ghi thành một **phiên** trong `~/.strip-comments/sessions` (giữ 20 phiên gần nhất), kèm mã băm SHA-256 của từng file trước và sau khi xử lý.
+
+- **Khôi phục theo phiên** (menu "Khôi phục từ backup" hoặc `scc --restore`): SCC so mã băm để biết file có bị sửa sau khi xử lý không. File **chưa đổi** được chọn sẵn và khôi phục an toàn; file **đã sửa sau khi xử lý** mặc định không chọn (khôi phục sẽ thay bản bạn sửa) và `--restore` từ chối trừ khi có `--force`; backup bị sửa hoặc mất thì không khôi phục. Trong menu có thể chọn "So sánh backup với file hiện tại" để xem chính xác bạn đã sửa gì.
+- **Backup không bao giờ bị ghi đè:** chạy ghi đè lần hai trên cùng file tạo `a.js.1.bak`, `a.js.2.bak`... thay vì thay mất `a.js.bak` gốc. File không có comment không bị ghi lại và không sinh backup.
+- **Tiếp tục lần chạy dở:** nếu bạn hủy giữa chừng hoặc tiến trình bị ngắt, menu chính hiện "Tiếp tục lần chạy dở" (hoặc dùng `scc --resume`). SCC chỉ xử lý các file còn lại, theo đúng cấu hình của phiên đó. File bị lỗi được thử lại.
+
+```bash
+scc --sessions                 # liệt kê phiên
+scc --restore                  # khôi phục phiên gần nhất (bỏ qua file đã sửa)
+scc --restore 20261124-0512    # khôi phục một phiên theo mã (gõ phần đầu là đủ)
+scc --restore --force --json   # ghi đè cả file đã sửa, in kết quả JSON
+scc --resume                   # xử lý nốt phiên dở dang
+```
+
+## Bỏ qua file (.sccignore, .gitignore)
+
+Khi quét thư mục, SCC bỏ qua theo luật trong `.gitignore` (có thể tắt bằng `--no-gitignore`) và `.sccignore`, cùng mẫu từ `--ignore` và khóa `exclude` trong config. Cú pháp giống `.gitignore`:
+
+```gitignore
+# chú thích
+vendor/            # cả thư mục vendor
+*.min.js           # mọi file .min.js
+/dist              # chỉ dist ở thư mục gốc
+src/**/*.test.js   # test ở mọi cấp trong src
+!src/keep.js       # ngoại lệ: vẫn xử lý file này
+```
+
+File ignore đặt trong thư mục con chỉ áp dụng cho thư mục đó. `.sccignore` được đọc sau `.gitignore` nên có thể ghi đè bằng `!`. Luật ignore chỉ áp dụng khi quét thư mục: file bạn chỉ định trực tiếp luôn được xử lý. SCC luôn bỏ qua `node_modules`, `dist`, `build`, `coverage`, `out`, thư mục ẩn, file `*.min.*`, `*.clean.*` và symlink.
+
+## Cấu hình dự án (.sccrc.json)
+
+Đặt `.sccrc.json` ở thư mục dự án (SCC tìm từ thư mục hiện tại đi lên). Cấu hình sai (khóa lạ, sai kiểu, giá trị ngoài miền) bị từ chối với thông báo rõ ràng.
+
+```json
+{
+  "preset": "safe",
+  "keepLicense": true,
+  "backup": true,
+  "exclude": ["vendor/", "*.generated.js"],
+  "preserve": ["TODO", "FIXME", "/@preserve/i"]
+}
+```
+
+| Khóa | Giá trị | Ý nghĩa |
+| --- | --- | --- |
+| `preset` | `safe`, `balanced`, `aggressive`, `minimal` | Bộ tùy chọn nền; các khóa khác ghi đè lên |
+| `keepLicense` | true/false | Giữ `/*!`, `@license`, `@preserve` |
+| `removeBlankLines` | true/false | Xóa mọi dòng trống |
+| `preserveLines`, `preserveColumns` | true/false | Giữ số dòng, giữ vị trí cột |
+| `safeMode` | true/false | Bỏ qua file có cảnh báo |
+| `safeThreshold` | số ≥ 0 | Số cảnh báo tối đa mỗi file khi `safeMode` |
+| `shrinkWarn` | 0 đến 1 | Cảnh báo khi file mất quá tỉ lệ này |
+| `verify` | `auto`, `full`, `off` | Kiểm tra cú pháp sau khi xóa |
+| `output` | `suffix`, `overwrite`, `dir` | Chế độ xuất |
+| `backup` | true/false | Tạo `.bak` khi ghi đè |
+| `maxMB` | số | Bỏ qua file lớn hơn (0 = không giới hạn) |
+| `exclude` | mảng chuỗi | Luật ignore thêm |
+| `preserve` | mảng chuỗi | Giữ comment chứa chuỗi, hoặc khớp `/regex/` |
+| `useGitignore` | true/false | Có đọc `.gitignore` không |
+
+Thứ tự ưu tiên: **cờ dòng lệnh > `--preset` > `.sccrc.json` > cấu hình toàn cục (`~/.strip-comments.json`) > mặc định**. Các mảng `exclude` và `preserve` được gộp từ mọi nguồn.
+
+| Preset | Mục tiêu |
+| --- | --- |
+| `safe` | Ưu tiên giữ code: chế độ an toàn, kiểm tra cú pháp đầy đủ, giữ bản quyền, backup |
+| `balanced` | Cân bằng tốc độ và an toàn (mặc định) |
+| `aggressive` | Xóa comment và dòng trống tối đa |
+| `minimal` | Ít thay đổi: giữ số dòng và cột, giữ bản quyền, chế độ an toàn |
+
+## Dùng trong script và CI
+
+```bash
+cat app.js | scc --stdin --lang js                 # lọc qua pipe
+scc src/ --json --dry-run                          # báo cáo JSON, không ghi file
+scc --check src/                                   # mã thoát 3 nếu còn comment
+scc src/ --quiet || echo "có file bị bỏ qua"       # chỉ dùng mã thoát
+```
+
+`--json` cho thư mục in một đối tượng gồm `summary` (số file, comment, byte trước/sau, số file bị ignore), `files` (từng file: `path`, `status`, `reason`, `comments`, `warnings`) và `exitCode`. Với `--stdin` hoặc URL, mỗi nguồn in một dòng JSON kèm trường `output`.
+
+Ví dụ GitHub Actions kiểm tra không còn comment:
+
+```yaml
+- uses: actions/setup-node@v4
+  with: { node-version: 20 }
+- run: npx github:N4mtapdev/scc --check src/
+```
 
 ## Hiệu năng và máy yếu
 
@@ -225,11 +349,18 @@ Cài đặt trong menu được lưu tại `~/.strip-comments.json`:
   "icons": "emoji",
   "maxMB": 5,
   "notify": false,
-  "recent": []
+  "recent": [],
+  "preserveLines": false,
+  "preserveColumns": false,
+  "safeMode": false,
+  "verify": "auto",
+  "safeThreshold": 0,
+  "shrinkWarn": 0.9,
+  "useGitignore": true
 }
 ```
 
-`output` nhận `suffix`, `overwrite` hoặc `dir`. `theme` nhận `aurora`, `forest` hoặc `sunset`. `icons` nhận `emoji` hoặc `plain`. `maxMB` là ngưỡng bỏ qua file lớn (0 = không giới hạn). Lịch sử được lưu riêng ở `~/.strip-comments-history.json`. Xóa file này để quay về mặc định.
+`output` nhận `suffix`, `overwrite` hoặc `dir`. `theme` nhận `aurora`, `forest` hoặc `sunset`. `icons` nhận `emoji` hoặc `plain`. `maxMB` là ngưỡng bỏ qua file lớn (0 = không giới hạn). `verify` nhận `auto`, `full` hoặc `off`. Lịch sử được lưu riêng ở `~/.strip-comments-history.json`. Xóa file này để quay về mặc định.
 
 ## Định dạng được hỗ trợ
 
@@ -270,9 +401,17 @@ scc/
 ├── src/
 │   ├── strip.mjs      # lõi xử lý comment, không phụ thuộc gì
 │   ├── ui.mjs         # thành phần giao diện dùng chung: menu, bảng, khung, tác vụ, trình xem cuộn
+│   ├── safety.mjs     # kiểm tra an toàn: đọc UTF-8, kiểm tra cú pháp, ghi nguyên tử
+│   ├── session.mjs    # nhật ký phiên chạy: mã băm, phân loại backup
+│   ├── ignore.mjs     # luật ignore kiểu .gitignore
+│   ├── config.mjs     # .sccrc.json: kiểm tra hợp lệ, preset
 │   ├── highlight.mjs  # tô màu cú pháp cho phần xem kết quả
 │   └── diff.mjs       # so sánh từng dòng giữa code gốc và code đã xóa comment
-├── test/              # test tự động (npm test)
+├── test/              # test tự động (npm test): engine, an toàn, CLI
+├── scripts/release.mjs# tạo gói phát hành (zip, tar.gz, checksum, ghi chú)
+├── ROADMAP.md         # hiện trạng so với roadmap
+├── CHANGELOG.md       # lịch sử thay đổi
+├── docs/releases/     # ghi chú phát hành viết tay cho từng phiên bản
 ├── dist/scc.mjs       # bản gộp một file, dùng cho link raw (tạo bằng node scripts/build.mjs)
 ├── scripts/build.mjs  # gộp bin/ và src/ thành dist/scc.mjs
 ├── run.sh             # chạy thẳng từ link raw, không cần cài
@@ -321,7 +460,28 @@ bash setup-github.sh
 
 Script mặc định dùng `N4mtapdev/scc` (bấm Enter hai lần để đồng ý, hoặc nhập tên khác nếu bạn fork). Nó tự điền tên vào README, `package.json`, `install.sh`, `run.sh` và `bin/cli.mjs`, dựng lại `dist/scc.mjs`, tạo commit, tạo kho Public rồi đẩy code lên. Nếu chưa có `gh`, script in sẵn các bước thủ công (tạo kho trên github.com rồi `git push`).
 
-Mỗi lần có thay đổi: tăng `version` trong `package.json` và hằng `VERSION` trong `bin/cli.mjs`, chạy `node scripts/build.mjs` để dựng lại bản gộp, rồi `git add -A && git commit -m "..." && git push`. Người dùng chạy `scc --update` sẽ nhận bản mới. Chạy `npm test` để kiểm tra trước khi đẩy, và workflow `.github/workflows/ci.yml` sẽ tự chạy test trên Node 18, 20, 22 sau mỗi lần push.
+Mỗi lần có thay đổi: tăng `version` trong `package.json` và hằng `VERSION` trong `bin/cli.mjs`, thêm mục `## <phiên bản>` vào `CHANGELOG.md`, chạy `node scripts/build.mjs` để dựng lại bản gộp, rồi `git add -A && git commit -m "..." && git push`.
+
+### Phát hành một phiên bản
+
+```bash
+node scripts/release.mjs             # kiểm tra, rồi tạo gói trong release/ (scc-v<ver>.zip, .tar.gz, .mjs, SHA256SUMS-v<ver>.txt, RELEASE_NOTES-v<ver>.md)
+node scripts/release.mjs --publish   # thêm: tạo GitHub Release bằng gh (cần đã git push)
+```
+
+Script kiểm tra trước khi đóng gói: `dist/scc.mjs` đúng với mã nguồn, phiên bản khớp giữa `package.json` và `bin/cli.mjs`, `CHANGELOG.md` có mục cho phiên bản này, và test đạt. ZIP được đọc lại để kiểm tra CRC từng file. Ghi chú phát hành lấy từ `docs/releases/v<phiên bản>.md` nếu có (ghi chú viết tay, đầy đủ), nếu không thì lấy mục tương ứng trong `CHANGELOG.md`. `CHANGELOG.md` luôn phải có mục cho phiên bản đang phát hành. Nếu không dùng `--publish`, bạn có thể kéo thả các file trong `release/` vào trang Releases trên GitHub (tag `v<phiên bản>`). Người dùng chạy `scc --update` sẽ nhận bản mới. Chạy `npm test` để kiểm tra trước khi đẩy, và workflow `.github/workflows/ci.yml` sẽ tự chạy test trên Node 18, 20, 22 sau mỗi lần push.
+
+## Dùng bản cũ theo tên nhánh
+
+Mỗi phiên bản có thể có một nhánh mang tên phiên bản (ví dụ `1.0.0`). Chọn phiên bản bằng biến `SCC_BRANCH`:
+
+```bash
+SCC_BRANCH=1.0.0 bash <(curl -fsSL https://raw.githubusercontent.com/N4mtapdev/scc/1.0.0/run.sh)     # chạy đúng bản 1.0.0
+curl -fsSL https://raw.githubusercontent.com/N4mtapdev/scc/1.0.0/install.sh | SCC_BRANCH=1.0.0 bash   # cài đúng bản 1.0.0
+bash <(curl -fsSL https://raw.githubusercontent.com/N4mtapdev/scc/main/run.sh)                        # luôn bản mới nhất
+```
+
+`SCC_BRANCH` cũng áp dụng cho `scc --update`. Quy ước: nhánh là số phiên bản không có chữ `v` (`1.0.0`), còn tag và GitHub Release dùng chữ `v` (`v1.0.0`) để không trùng tên với nhánh.
 
 ## Giấy phép
 

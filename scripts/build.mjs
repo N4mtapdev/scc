@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MODULES = [["strip", "src/strip.mjs"], ["ui", "src/ui.mjs"], ["highlight", "src/highlight.mjs"], ["diff", "src/diff.mjs"]];
+const MODULES = [["strip", "src/strip.mjs"], ["safety", "src/safety.mjs"], ["ignore", "src/ignore.mjs"], ["config", "src/config.mjs"], ["session", "src/session.mjs"], ["ui", "src/ui.mjs"], ["highlight", "src/highlight.mjs"], ["diff", "src/diff.mjs"]];
 const ENTRY = "bin/cli.mjs";
 const OUT = path.join(ROOT, "dist", "scc.mjs");
 

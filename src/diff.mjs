@@ -30,6 +30,18 @@ export function buildDiff(src, opts, { maxLines = 500, context = 2 } = {}) {
   const bLines = stripComments(aLines.join("\n"), opts).split("\n");
   const ops = lineDiffOps(aLines, bLines);
 
+  return { ...rowsFromOps(aLines, bLines, ops, context), truncated, maxLines };
+}
+
+// So sánh hai đoạn text bất kỳ (ví dụ backup với file hiện tại); chỉ so sánh maxLines dòng đầu mỗi bên
+export function buildTextDiff(aText, bText, { maxLines = 800, context = 2 } = {}) {
+  const a = aText.split("\n"), b = bText.split("\n");
+  const truncated = a.length > maxLines || b.length > maxLines;
+  const aL = a.slice(0, maxLines), bL = b.slice(0, maxLines);
+  return { ...rowsFromOps(aL, bL, lineDiffOps(aL, bL), context), truncated, maxLines };
+}
+
+function rowsFromOps(aLines, bLines, ops, context) {
   // giữ lại dòng không đổi nằm gần chỗ thay đổi
   const near = new Array(ops.length).fill(false);
   let lastChange = -Infinity;
@@ -70,7 +82,7 @@ export function buildDiff(src, opts, { maxLines = 500, context = 2 } = {}) {
   }
   flushSkip();
   const gw = String(Math.max(aLines.length, bLines.length)).length;
-  return { rows, removed, modified, truncated, maxLines, gw };
+  return { rows, removed, modified, gw };
 }
 
 const BG_DEL = [64, 26, 30], BG_ADD = [22, 58, 36];

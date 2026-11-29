@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// Strip Comments CLI v1.4.0: bản gộp một file, tạo bởi scripts/build.mjs. Đừng sửa trực tiếp.
+// Strip Comments CLI v1.0.0: bản gộp một file, tạo bởi scripts/build.mjs. Đừng sửa trực tiếp.
 import * as __node_child_process from "node:child_process";
+import * as __node_crypto from "node:crypto";
 import * as __node_fs from "node:fs";
 import * as __node_os from "node:os";
 import * as __node_path from "node:path";
 import * as __node_readline from "node:readline";
 import * as __node_url from "node:url";
+import * as __node_vm from "node:vm";
 const __SCC_BUNDLE__ = true;
 const __m = {};
 
@@ -18,10 +20,19 @@ const KEYWORDS = new Set([
 ]);
 
 const isLicense = (c, o) =>
-  o.keepLicense && (/^\/\*!/.test(c) || /@license|@preserve/.test(c));
+  (o.keepLicense && (/^\/\*!/.test(c) || /@license|@preserve/.test(c))) || !!(o._pre && o._pre.test(c));
+
+const KW_PAREN = new Set(["if", "while", "for", "with"]);
+
+// Ghi nhận cảnh báo (tối đa 20) để lớp bên trên quyết định có ghi file hay không
+function warnAt(o, code, s, pos) {
+  if (!o.warnings || o.warnings.length >= 20) return;
+  o.warnings.push({ code, line: s.slice(0, pos).split("\n").length });
+}
 
 function strip(s, o) {
   let i = 0;
+  let braceClosed = false;
   const n = s.length;
 
   // Kết quả được dựng theo từng dòng: `done` chứa các dòng đã hoàn tất,
@@ -32,6 +43,7 @@ function strip(s, o) {
     const done = [];
     let cur = "", last = "", blank = true, trail = 0;
     let depth = 0, prev = "", word = "", inId = false;
+    const parens = [];
 
     const track = (str) => {
       if (!str) return;
@@ -69,11 +81,12 @@ function strip(s, o) {
     // nếu comment nằm cuối dòng thì cắt khoảng trắng thừa phía trước.
     const eol = () => {
       let j = i;
-      while (j < n && (s[j] === " " || s[j] === "\t" || s[j] === "\r")) j++;
+      while (j < n && (s[j] === " " || s[j] === "\t")) j++;
+      const nl = s[j] === "\n" ? 1 : s[j] === "\r" && s[j + 1] === "\n" ? 2 : 0;
       if (blank) {
         if (j >= n) { newLine(); return; }
-        if (s[j] === "\n") { i = j + 1; newLine(); }
-      } else if (j >= n || s[j] === "\n") {
+        if (nl) { i = j + nl; newLine(); }
+      } else if (j >= n || nl) {
         i = j;
         if (trail) {
           cur = cur.slice(0, cur.length - trail);
@@ -99,6 +112,8 @@ function strip(s, o) {
             inId = true;
             prev = "a";
           } else {
+            if (ch === "(") parens.push(KW_PAREN.has(word));
+            if (ch === ")") { prev = parens.pop() ? "k" : ")"; word = ""; inId = false; j++; continue; }
             word = ""; inId = false; prev = ch;
           }
           j++;
@@ -111,14 +126,22 @@ function strip(s, o) {
       }
 
       if (o.line && c === "/" && d === "/" && !(o.urlGuard && (s[i - 1] === ":" || s[i - 1] === "("))) {
-        while (i < n && s[i] !== "\n") i++;
+        const start = i;
+        while (i < n && s[i] !== "\n" && !(s[i] === "\r" && s[i + 1] === "\n")) i++;
+        if (o._pre) {
+          const text = s.slice(start, i);
+          if (o._pre.test(text)) { emit(text); continue; }
+        }
         if (o.stats) o.stats.comments++;
-        eol();
+        if (o.warnings && /<\/|\/>/.test(s.slice(start, i))) warnAt(o, "markup-in-comment", s, start);
+        if (o.preserveColumns) emit(" ".repeat(i - start));
+        else if (!o.preserveLines) eol();
         continue;
       }
 
       if (c === "/" && d === "*") {
         const e = s.indexOf("*/", i + 2);
+        if (e < 0) warnAt(o, "unterminated-comment", s, i);
         const end = e < 0 ? n : e + 2;
         const comment = s.slice(i, end);
         if (isLicense(comment, o)) {
@@ -129,6 +152,13 @@ function strip(s, o) {
         i = end;
         if (o.stats) o.stats.comments++;
         const after = s[i] || "";
+        if (o.preserveColumns) { emit(comment.replace(/[^\r\n]/g, " ")); continue; }
+        if (o.preserveLines) {
+          const nls = comment.match(/\r?\n/g);
+          if (nls) emit(nls.join(""));
+          else if (/[\w$]/.test(last) && /[\w$]/.test(after)) { cur += " "; track(" "); }
+          continue;
+        }
         if (/[\w$]/.test(last) && /[\w$]/.test(after)) {
           cur += " ";
           track(" ");
@@ -145,6 +175,7 @@ function strip(s, o) {
           else if (s[j] === "\n" && !o.line) break;
           j++;
         }
+        if (s[j] !== c) warnAt(o, "unterminated-string", s, i);
         emit(s.slice(i, j + 1));
         i = j + 1;
         prev = '"'; word = ""; inId = false;
@@ -152,6 +183,7 @@ function strip(s, o) {
       }
 
       if (o.template && c === "`") {
+        const tplStart = i;
         emit("`");
         i++;
         while (i < n && s[i] !== "`") {
@@ -159,13 +191,15 @@ function strip(s, o) {
           if (s[i] === "$" && s[i + 1] === "{") {
             emit("${");
             i += 2;
+            braceClosed = false;
             emit(code(true));
-            emit("}");
+            if (braceClosed) emit("}");
             continue;
           }
           emitCh(s[i++]);
         }
-        emit("`");
+        if (i < n) emit("`");
+        else warnAt(o, "unterminated-template", s, tplStart);
         i++;
         prev = '"'; word = ""; inId = false;
         continue;
@@ -175,6 +209,7 @@ function strip(s, o) {
         const canStartRegex =
           prev === "" ||
           "(,=:[!&|?{};+-*%<>~^".includes(prev) ||
+          prev === "k" ||
           (prev === "a" && KEYWORDS.has(word));
         if (canStartRegex) {
           let j = i + 1, inClass = false;
@@ -201,7 +236,7 @@ function strip(s, o) {
       if (stopAtBrace) {
         if (c === "{") depth++;
         else if (c === "}") {
-          if (depth === 0) { i++; return done.join("") + cur; }
+          if (depth === 0) { i++; braceClosed = true; return done.join("") + cur; }
           depth--;
         }
       }
@@ -245,13 +280,20 @@ function stripHtml(source, opts = {}) {
     }
   );
 
+  { const last = s.lastIndexOf("<!--"); if (last >= 0 && s.indexOf("-->", last + 4) < 0) warnAt(opts, "unterminated-html-comment", s, last); }
   const keep = (c) =>
-    /^<!--\[if|^<!\[endif|^<!--!/.test(c) ||
+    /^<!--\[if|^<!\[endif|^<!--!/.test(c) || !!(opts._pre && opts._pre.test(c)) ||
     (opts.keepLicense && /@license|@preserve/.test(c));
 
-  const drop = () => { if (opts.stats) opts.stats.comments++; return ""; };
-  s = s.replace(/^[ \t]*(<!--(?:(?!-->)[\s\S])*-->)[ \t]*(?:\r?\n|$)/gm, (m, c) => (keep(c) ? m : drop()));
-  s = s.replace(/<!--[\s\S]*?-->/g, (c) => (keep(c) ? c : drop()));
+  const layout = opts.preserveLines || opts.preserveColumns;
+  const drop = (text) => {
+    if (opts.stats) opts.stats.comments++;
+    if (opts.preserveColumns) return text.replace(/[^\r\n]/g, " ");
+    if (opts.preserveLines) return (text.match(/\r?\n/g) || []).join("");
+    return "";
+  };
+  if (!layout) s = s.replace(/^[ \t]*(<!--(?:(?!-->)[\s\S])*-->)[ \t]*(?:\r?\n|$)/gm, (m, c) => (keep(c) ? m : drop(c)));
+  s = s.replace(/<!--[\s\S]*?-->/g, (c) => (keep(c) ? c : drop(c)));
   return s.replace(/\u0001(\d+)\u0001/g, (_, k) => held[+k]);
 }
 
@@ -276,16 +318,394 @@ function detectLanguage(source, filename = "") {
  * @param {{ language?: "html"|"css"|"scss"|"js", filename?: string, stats?: {comments:number},
  *           keepLicense?: boolean, removeBlankLines?: boolean }} [opts]
  */
-function stripComments(source, opts = {}) {
+// "TODO" giữ mọi comment chứa chuỗi đó; "/regex/i" dùng biểu thức chính quy
+function compilePreserve(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const parts = list.map((p) => {
+    const m = /^\/(.+)\/([gimsuy]*)$/.exec(p);
+    return m ? `(?:${m[1]})` : p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  });
+  try { return new RegExp(parts.join("|")); } catch { return null; }
+}
+
+function stripComments(source, optsIn = {}) {
+  const opts = optsIn.preserve && optsIn.preserve.length ? { ...optsIn, _pre: compilePreserve(optsIn.preserve) } : optsIn;
   const lang = opts.language ?? detectLanguage(source, opts.filename);
   const fn = { html: stripHtml, css: stripCss, scss: stripScss, js: stripJs }[lang] ?? stripJs;
-  let out = fn(source, opts).replace(/[ \t]+$/gm, "");
-  if (opts.removeBlankLines) {
-    out = out.replace(/^\s*\n/gm, "").replace(/\n\s*$/, "\n");
+  const bom = source.charCodeAt(0) === 0xfeff;
+  const text = bom ? source.slice(1) : source;
+  let out = fn(text, opts).replace(/[ \t]+(?=\r?$)/gm, "");
+  if (opts.removeBlankLines && !opts.preserveLines && !opts.preserveColumns) {
+    const crlf = (text.match(/\r\n/g) || []).length;
+    const lf = (text.match(/\n/g) || []).length - crlf;
+    const nl = crlf > lf ? "\r\n" : "\n"; // theo kiểu xuống dòng chiếm đa số
+    out = out.replace(/(^|\n)(?:[ \t]*\r?\n)+/g, "$1").replace(/\s*$/, (m) => (m ? nl : ""));
+  }
+  return bom ? "\uFEFF" + out : out;
+}
+return { stripCss, stripScss, stripJs, stripHtml, detectLanguage, compilePreserve, stripComments };
+})();
+
+// ── src/safety.mjs
+__m.safety = (() => {
+const vm = __node_vm.default;
+const fs = __node_fs.default;
+const os = __node_os.default;
+const path = __node_path.default;
+const { spawnSync } = __node_child_process;
+// Kiểm tra an toàn sau khi xóa comment: phát hiện file không an toàn để ghi.
+
+
+
+
+
+
+const JS_EXT = new Set([".js", ".mjs", ".cjs"]);
+const DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// Đọc file thành chuỗi UTF-8, giữ nguyên BOM. Trả về { error } nếu không an toàn để xử lý.
+function decodeSafe(buf) {
+  if (buf.includes(0)) return { error: "file nhị phân (có byte NUL)" };
+  try {
+    return { text: DECODER.decode(buf), bytes: buf.length };
+  } catch {
+    return { error: "không phải UTF-8 (UTF-16 hoặc mã hóa khác), tránh làm hỏng nội dung" };
+  }
+}
+
+function readTextSafe(file) {
+  return decodeSafe(fs.readFileSync(file));
+}
+
+// Dò nhanh 8 KB đầu để phát hiện file nhị phân hoặc không phải UTF-8 trước khi chạy
+function probeFile(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(8192);
+    const head = buf.subarray(0, fs.readSync(fd, buf, 0, 8192, 0));
+    if (head.includes(0)) return { risky: "nhị phân" };
+    try { new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(head, { stream: true }); }
+    catch { return { risky: "không phải UTF-8" }; }
+    return { risky: null };
+  } catch {
+    return { risky: null };
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* bỏ qua */ } }
+  }
+}
+
+// Mô tả bằng tiếng Việt cho các mã cảnh báo của engine
+const WARNING_TEXT = {
+  "unterminated-comment": "comment /* không đóng, sẽ xóa đến hết file",
+  "unterminated-string": "chuỗi không đóng",
+  "unterminated-template": "template literal không đóng",
+  "unterminated-html-comment": "comment HTML không đóng",
+  "markup-in-comment": "comment chứa thẻ đóng (có thể là JSX bị nhận nhầm)",
+  "large-shrink": "xóa phần lớn nội dung file (bất thường)",
+};
+const CRITICAL = new Set(["unterminated-comment"]);
+
+function parsesScript(code) {
+  try { new vm.Script(code); return true; }
+  catch (e) { return !(e instanceof SyntaxError); }
+}
+
+let seq = 0;
+function parsesModule(code) {
+  const tmp = path.join(os.tmpdir(), `scc-verify-${process.pid}-${seq++}.mjs`);
+  try {
+    fs.writeFileSync(tmp, code);
+    return spawnSync(process.execPath, ["--check", tmp], { timeout: 15000 }).status === 0;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+// So sánh khả năng biên dịch của code gốc và code đã xóa comment (chỉ cho .js/.mjs/.cjs).
+// Gốc hợp lệ mà kết quả lỗi cú pháp nghĩa là engine đã làm hỏng code.
+// full=true: kiểm tra cả file ESM (import/export) bằng tiến trình con, chậm hơn.
+function verifyJs(src, out, filename, { full = false } = {}) {
+  if (!JS_EXT.has(path.extname(filename || "").toLowerCase())) return { checked: false };
+  if (parsesScript(src)) return { checked: true, ok: parsesScript(out) };
+  if (!full) return { checked: false, reason: "esm" };
+  if (!parsesModule(src)) return { checked: false, reason: "original-invalid" };
+  return { checked: true, ok: parsesModule(out) };
+}
+
+// Ghi file nguyên tử: ghi ra file tạm cùng thư mục rồi đổi tên, không bao giờ để file ghi dở.
+function writeAtomic(dest, data) {
+  const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.scc-${process.pid}.tmp`);
+  try {
+    fs.writeFileSync(tmp, data);
+    try { fs.chmodSync(tmp, fs.statSync(dest).mode); } catch { /* file đích chưa tồn tại */ }
+    fs.renameSync(tmp, dest);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+function copyAtomic(from, dest) {
+  writeAtomic(dest, fs.readFileSync(from));
+}
+return { decodeSafe, readTextSafe, probeFile, WARNING_TEXT, CRITICAL, verifyJs, writeAtomic, copyAtomic };
+})();
+
+// ── src/ignore.mjs
+__m.ignore = (() => {
+
+// Bộ lọc kiểu .gitignore (tập con hay dùng): #, !, dấu / đầu và cuối, *, **, ?, [abc].
+const esc = (c) => c.replace(/[.+^${}()|\\]/g, "\\$&");
+
+function globToRegex(glob) {
+  let re = "";
+  for (let i = 0; i < glob.length;) {
+    const c = glob[i];
+    if (c === "*") {
+      if (glob[i + 1] === "*") {
+        const atStart = i === 0 || glob[i - 1] === "/";
+        if (atStart && glob[i + 2] === "/") { re += "(?:.*/)?"; i += 3; continue; }
+        re += ".*"; i += 2; continue;
+      }
+      re += "[^/]*"; i++; continue;
+    }
+    if (c === "?") { re += "[^/]"; i++; continue; }
+    if (c === "[") {
+      const j = glob.indexOf("]", i + 2);
+      if (j > 0) {
+        let cls = glob.slice(i + 1, j);
+        if (cls[0] === "!") cls = "^" + cls.slice(1);
+        re += `[${cls.replace(/\\/g, "\\\\")}]`;
+        i = j + 1;
+        continue;
+      }
+    }
+    if (c === "\\" && i + 1 < glob.length) { re += esc(glob[i + 1]); i += 2; continue; }
+    re += esc(c);
+    i++;
+  }
+  return re;
+}
+
+function parseIgnore(text) {
+  const rules = [];
+  for (let line of String(text).split(/\r?\n/)) {
+    line = line.replace(/\s+$/, "");
+    if (!line || line.startsWith("#")) continue;
+    let neg = false;
+    if (line.startsWith("!")) { neg = true; line = line.slice(1); }
+    else if (line.startsWith("\\#") || line.startsWith("\\!")) line = line.slice(1);
+    let dirOnly = false;
+    if (line.endsWith("/")) { dirOnly = true; line = line.slice(0, -1); }
+    if (!line) continue;
+    const anchored = line.includes("/");
+    if (line.startsWith("/")) line = line.slice(1);
+    const body = globToRegex(line);
+    rules.push({ re: new RegExp(anchored ? `^${body}$` : `^(?:.*/)?${body}$`), neg, dirOnly });
+  }
+  return rules;
+}
+
+// Nhiều lớp luật, mỗi lớp áp dụng cho thư mục chứa file ignore của nó (như git).
+class IgnoreSet {
+  constructor() { this.layers = []; }
+  add(base, rules) { if (rules.length) this.layers.push({ base, rules }); }
+  ignored(rel, isDir) {
+    let result = false;
+    for (const { base, rules } of this.layers) {
+      let sub;
+      if (!base) sub = rel;
+      else if (rel.startsWith(base + "/")) sub = rel.slice(base.length + 1);
+      else continue;
+      for (const r of rules) {
+        if (r.dirOnly && !isDir) continue;
+        if (r.re.test(sub)) result = !r.neg;
+      }
+    }
+    return result;
+  }
+}
+return { globToRegex, parseIgnore, IgnoreSet };
+})();
+
+// ── src/config.mjs
+__m.config = (() => {
+const fs = __node_fs.default;
+const os = __node_os.default;
+const path = __node_path.default;
+// Cấu hình theo dự án (.sccrc.json): kiểm tra hợp lệ, preset, tìm file từ thư mục hiện tại đi lên.
+
+
+
+
+const PRESETS = {
+  safe: { safeMode: true, verify: "full", backup: true, keepLicense: true, output: "suffix" },
+  balanced: { safeMode: false, verify: "auto", backup: true, keepLicense: false },
+  aggressive: { removeBlankLines: true, keepLicense: false, safeMode: false, preserveLines: false, preserveColumns: false, verify: "auto" },
+  minimal: { preserveLines: true, preserveColumns: true, keepLicense: true, removeBlankLines: false, safeMode: true },
+};
+
+const BOOL = (v) => (typeof v === "boolean" ? null : "phải là true hoặc false");
+const ENUM = (...vals) => (v) => (vals.includes(v) ? null : `phải là một trong: ${vals.join(", ")}`);
+const NUM = (min, max) => (v) => (typeof v === "number" && Number.isFinite(v) && v >= min && v <= max ? null : `phải là số từ ${min} đến ${max}`);
+const STRS = (v) => (Array.isArray(v) && v.every((x) => typeof x === "string") ? null : "phải là mảng chuỗi");
+
+const SCHEMA = {
+  preset: ENUM(...Object.keys(PRESETS)),
+  keepLicense: BOOL, removeBlankLines: BOOL, preserveLines: BOOL, preserveColumns: BOOL,
+  safeMode: BOOL, backup: BOOL, notify: BOOL, useGitignore: BOOL,
+  verify: ENUM("auto", "full", "off"),
+  output: ENUM("suffix", "overwrite", "dir"),
+  maxMB: NUM(0, 1024), safeThreshold: NUM(0, 1000), shrinkWarn: NUM(0, 1),
+  exclude: STRS, preserve: STRS,
+  theme: ENUM("aurora", "forest", "sunset", "ocean", "rose", "mono"),
+  icons: ENUM("emoji", "plain"),
+};
+const CONFIG_KEYS = Object.keys(SCHEMA);
+
+// Trả về { values, errors }. Giá trị hợp lệ được giữ lại, khóa lạ hoặc sai kiểu được báo lỗi.
+function validateConfig(obj) {
+  const errors = [];
+  const values = {};
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { values, errors: ["nội dung phải là một đối tượng JSON {...}"] };
+  for (const [k, v] of Object.entries(obj)) {
+    if (!(k in SCHEMA)) { errors.push(`khóa không hợp lệ "${k}"`); continue; }
+    const e = SCHEMA[k](v);
+    if (e) errors.push(`"${k}" ${e}`);
+    else values[k] = v;
+  }
+  return { values, errors };
+}
+
+// preset đặt giá trị nền, các khóa khác trong cùng nguồn ghi đè lên
+function expandPreset(values) {
+  const { preset, ...rest } = values;
+  return preset && PRESETS[preset] ? { ...PRESETS[preset], ...rest } : rest;
+}
+
+function findProjectConfig(startDir) {
+  const home = os.homedir();
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const f = path.join(dir, ".sccrc.json");
+    if (fs.existsSync(f)) return f;
+    const parent = path.dirname(dir);
+    if (parent === dir || dir === home) return null;
+    dir = parent;
+  }
+}
+
+function loadProjectConfig(startDir) {
+  const file = findProjectConfig(startDir);
+  if (!file) return { file: null, values: {}, errors: [] };
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch (e) { return { file, values: {}, errors: [`JSON không hợp lệ: ${e.message}`] }; }
+  const { values, errors } = validateConfig(raw);
+  return { file, values: errors.length ? {} : expandPreset(values), errors };
+}
+return { PRESETS, SCHEMA, CONFIG_KEYS, validateConfig, expandPreset, findProjectConfig, loadProjectConfig };
+})();
+
+// ── src/session.mjs
+__m.session = (() => {
+const fs = __node_fs.default;
+const os = __node_os.default;
+const path = __node_path.default;
+const crypto = __node_crypto.default;
+// Phiên chạy: nhật ký mỗi lần xử lý, dùng để khôi phục an toàn (so mã băm) và tiếp tục lần chạy dở.
+
+
+
+
+
+const sessionDir = () => path.join(os.homedir(), ".strip-comments", "sessions");
+const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
+
+const KEEP = 20;
+const CFG_KEYS = [
+  "output", "backup", "keepLicense", "removeBlankLines", "preserveLines", "preserveColumns", "preserve",
+  "verify", "safeMode", "safeThreshold", "shrinkWarn", "maxMB",
+];
+const p2 = (n) => String(n).padStart(2, "0");
+
+function newSession(root, cfg, files) {
+  const d = new Date();
+  const id = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}-${crypto.randomBytes(2).toString("hex")}`;
+  const snap = {};
+  for (const k of CFG_KEYS) if (cfg[k] !== undefined) snap[k] = cfg[k];
+  return { id, t: Date.now(), root: path.resolve(root), status: "running", cfg: snap, files: files.map((f) => path.resolve(f)), done: [], restored: [] };
+}
+
+function prune() {
+  try {
+    const names = fs.readdirSync(sessionDir()).filter((n) => n.endsWith(".json")).sort().reverse();
+    for (const n of names.slice(KEEP)) fs.rmSync(path.join(sessionDir(), n), { force: true });
+  } catch { /* bỏ qua */ }
+}
+
+function saveSession(s) {
+  fs.mkdirSync(sessionDir(), { recursive: true });
+  const file = path.join(sessionDir(), `${s.id}.json`);
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(s));
+  fs.renameSync(tmp, file);
+  prune();
+}
+
+function listSessions() {
+  let names = [];
+  try { names = fs.readdirSync(sessionDir()).filter((n) => n.endsWith(".json")).sort().reverse(); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    try { out.push(JSON.parse(fs.readFileSync(path.join(sessionDir(), n), "utf8"))); } catch { /* bỏ qua file hỏng */ }
   }
   return out;
 }
-return { stripCss, stripScss, stripJs, stripHtml, detectLanguage, stripComments };
+
+// "last" hoặc một mã phiên (hoặc phần đầu của mã)
+function findSession(idOrLast) {
+  const all = listSessions();
+  if (!idOrLast || idOrLast === "last") return all[0] || null;
+  return all.find((s) => s.id === idOrLast || s.id.startsWith(idOrLast)) || null;
+}
+
+function remainingFiles(s) {
+  const done = new Set(s.done.map((d) => d.f));
+  return s.files.filter((f) => !done.has(f));
+}
+
+// Phiên dở dang gần nhất (đang chạy hoặc bị hủy, còn file chưa xử lý), trong 7 ngày
+function unfinishedSession() {
+  const limit = Date.now() - 7 * 24 * 3600 * 1000;
+  return listSessions().find((s) => s.status !== "done" && s.t > limit && remainingFiles(s).length > 0) || null;
+}
+
+const STATE_TEXT = {
+  safe: "chưa đổi sau khi xử lý",
+  modified: "ĐÃ SỬA sau khi xử lý",
+  "already-original": "đã là bản gốc",
+  "file-missing": "file không còn",
+  "bak-missing": "mất file backup",
+  "bak-changed": "backup bị sửa",
+  "no-backup": "không có backup",
+};
+
+// Đánh giá có nên khôi phục một mục không, dựa trên mã băm lúc xử lý
+function classifyEntry(e) {
+  if (!e.bak) return { state: "no-backup" };
+  let bak;
+  try { bak = fs.readFileSync(e.bak); } catch { return { state: "bak-missing" }; }
+  if (sha256(bak) !== e.hashBefore) return { state: "bak-changed" };
+  let cur;
+  try { cur = fs.readFileSync(e.f); } catch { return { state: "file-missing", restorable: true }; }
+  const h = sha256(cur);
+  if (h === e.hashBefore) return { state: "already-original" };
+  if (h === e.hashAfter) return { state: "safe", restorable: true };
+  return { state: "modified", restorable: true, risky: true };
+}
+return { sessionDir, sha256, newSession, saveSession, listSessions, findSession, remainingFiles, unfinishedSession, STATE_TEXT, classifyEntry };
 })();
 
 // ── src/ui.mjs
@@ -969,6 +1389,18 @@ function buildDiff(src, opts, { maxLines = 500, context = 2 } = {}) {
   const bLines = stripComments(aLines.join("\n"), opts).split("\n");
   const ops = lineDiffOps(aLines, bLines);
 
+  return { ...rowsFromOps(aLines, bLines, ops, context), truncated, maxLines };
+}
+
+// So sánh hai đoạn text bất kỳ (ví dụ backup với file hiện tại); chỉ so sánh maxLines dòng đầu mỗi bên
+function buildTextDiff(aText, bText, { maxLines = 800, context = 2 } = {}) {
+  const a = aText.split("\n"), b = bText.split("\n");
+  const truncated = a.length > maxLines || b.length > maxLines;
+  const aL = a.slice(0, maxLines), bL = b.slice(0, maxLines);
+  return { ...rowsFromOps(aL, bL, lineDiffOps(aL, bL), context), truncated, maxLines };
+}
+
+function rowsFromOps(aLines, bLines, ops, context) {
   // giữ lại dòng không đổi nằm gần chỗ thay đổi
   const near = new Array(ops.length).fill(false);
   let lastChange = -Infinity;
@@ -1009,7 +1441,7 @@ function buildDiff(src, opts, { maxLines = 500, context = 2 } = {}) {
   }
   flushSkip();
   const gw = String(Math.max(aLines.length, bLines.length)).length;
-  return { rows, removed, modified, truncated, maxLines, gw };
+  return { rows, removed, modified, gw };
 }
 
 const BG_DEL = [64, 26, 30], BG_ADD = [22, 58, 36];
@@ -1041,7 +1473,7 @@ function diffRowToString(row, hx, width, gw) {
   const used = gw + 3 + vlen(content);
   return `${fgbg(bg, fg)}${num} ${sign} ${content}${" ".repeat(Math.max(0, W - used))}\x1b[0m`;
 }
-return { lineDiffOps, buildDiff, diffRowToString };
+return { lineDiffOps, buildDiff, buildTextDiff, diffRowToString };
 })();
 
 // ── bin/cli.mjs
@@ -1052,18 +1484,22 @@ const readline = __node_readline.default;
 const { spawnSync } = __node_child_process;
 const { fileURLToPath } = __node_url;
 const { stripComments, detectLanguage } = __m.strip;
+const { probeFile, readTextSafe, decodeSafe, verifyJs, writeAtomic, copyAtomic, WARNING_TEXT, CRITICAL } = __m.safety;
+const { IgnoreSet, parseIgnore } = __m.ignore;
+const { PRESETS, loadProjectConfig } = __m.config;
 const { highlight } = __m.highlight;
-const { buildDiff, diffRowToString } = __m.diff;
+const { buildDiff, buildTextDiff, diffRowToString } = __m.diff;
+const { newSession, saveSession, listSessions, findSession, remainingFiles, unfinishedSession, classifyEntry, STATE_TEXT, sha256 } = __m.session;
 const {
   c, sym, THEMES, THEME_KEYS, setTheme, setIcons, ic, accent, gradText, gradColor, fgRgb,
   pad, truncate, tailTrunc, cols, termRows, clear, sleep, setTitle,
   fmtBytes, fmtDur, fmtDate, bar, savBar, savText, extPaint, badge, chip, kv,
   printBox, header, callout, animatedCallout, table, spinner, tasks, menu, pager, pause, ask, confirm, spark, useColor,
 } = __m.ui;
-const VERSION = "1.4.0";
+const VERSION = "1.0.0";
 // Kho GitHub dùng cho lệnh cập nhật. Chạy setup-github.sh để tự điền đúng tên của bạn.
 const REPO = process.env.SCC_REPO || "N4mtapdev/scc";
-const BRANCH = "main";
+const BRANCH = process.env.SCC_BRANCH || "main";
 const RAW_BASE = process.env.SCC_RAW_BASE || `https://raw.githubusercontent.com/${REPO}/${BRANCH}`;
 const TARBALL = process.env.SCC_TARBALL_URL || `https://codeload.github.com/${REPO}/tar.gz/refs/heads/${BRANCH}`;
 const INSTALL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1078,7 +1514,38 @@ const HIST_PATH = path.join(os.homedir(), ".strip-comments-history.json");
 const DEFAULTS = {
   keepLicense: false, removeBlankLines: false, output: "suffix", backup: true,
   theme: "aurora", icons: "emoji", maxMB: 5, notify: false, recent: [],
+  preserveLines: false, preserveColumns: false, safeMode: false, verify: "auto",
+  safeThreshold: 0, shrinkWarn: 0.9, exclude: [], preserve: [], useGitignore: true,
 };
+const PRESET_DESC = { safe: "ưu tiên giữ code, kiểm tra kỹ", balanced: "cân bằng tốc độ và an toàn", aggressive: "xóa comment và dòng trống tối đa", minimal: "ít thay đổi, giữ bố cục" };
+const VERIFY_STEPS = ["auto", "full", "off"];
+const VERIFY_LABEL = { auto: "Tự động (.js CommonJS)", full: "Đầy đủ (cả ESM, chậm hơn)", off: "Tắt" };
+
+// Tùy chọn gửi cho engine từ cấu hình
+const engineOpts = (cfg) => ({
+  keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines,
+  preserveLines: cfg.preserveLines, preserveColumns: cfg.preserveColumns, preserve: cfg.preserve,
+});
+
+const fmtWarn = (w) => `${WARNING_TEXT[w.code] || w.code}${w.line ? ` (dòng ${w.line})` : ""}`;
+
+// Xử lý một đoạn text và đánh giá độ an toàn của kết quả
+function processText(src, filename, cfg, language) {
+  const stats = { comments: 0 }, warnings = [];
+  const out = stripComments(src, { filename, language, ...engineOpts(cfg), stats, warnings });
+  if (cfg.shrinkWarn > 0 && !cfg.preserveLines && !cfg.preserveColumns && src.length >= 4096 && out.length < src.length * (1 - cfg.shrinkWarn)) {
+    warnings.push({ code: "large-shrink", line: 0 });
+  }
+  let reason = null;
+  const crit = warnings.find((w) => CRITICAL.has(w.code));
+  if (crit) reason = fmtWarn(crit);
+  else if (cfg.verify !== "off") {
+    const v = verifyJs(src, out, filename, { full: cfg.verify === "full" });
+    if (v.checked && !v.ok) reason = "xóa comment làm code bị lỗi cú pháp";
+  }
+  if (!reason && cfg.safeMode && warnings.length > (cfg.safeThreshold || 0)) reason = fmtWarn(warnings[0]);
+  return { out, stats, warnings, reason: reason && !cfg.force ? reason : null, forced: !!(reason && cfg.force) };
+}
 const MAXMB_STEPS = [1, 2, 5, 10, 0];
 const IS_TERMUX = !!process.env.TERMUX_VERSION || (process.env.PREFIX || "").includes("com.termux");
 const TIPS = [
@@ -1132,9 +1599,11 @@ function recordRun(sum, cfg) {
   h.runs.length = Math.min(h.runs.length, 30);
   saveHist(h);
 }
+let GLOBAL_CFG = null;
 function addRecent(cfg, dir) {
-  cfg.recent = [dir, ...(cfg.recent || []).filter((d) => d !== dir)].slice(0, 5);
-  saveConfig(cfg);
+  const g = GLOBAL_CFG || cfg;
+  g.recent = [dir, ...(g.recent || []).filter((d) => d !== dir)].slice(0, 5);
+  saveConfig(g);
 }
 
 /* ───────────── tiện ích ───────────── */
@@ -1157,19 +1626,37 @@ function notifyDone(cfg, title, text, elapsed) {
 const fail = (title, cause, hint) =>
   callout("err", title, [cause, hint ? c.gray(`→ ${hint}`) : ""].filter(Boolean));
 
-function walk(dir, acc = []) {
-  let entries = [];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      if (!e.name.startsWith(".") && !IGNORE_DIRS.has(e.name)) walk(p, acc);
-    } else if (EXTS.has(path.extname(e.name).toLowerCase()) && !/\.(clean|min)\./.test(e.name)) {
-      acc.push(p);
+// Quét thư mục theo luật .gitignore, .sccignore và cấu hình exclude. Symlink bị bỏ qua và được đếm.
+function scanDir(root, cfg) {
+  const files = [];
+  let ignored = 0, symlinks = 0;
+  const ig = new IgnoreSet();
+  ig.add("", parseIgnore((cfg.exclude || []).join("\n")));
+  const names = cfg.useGitignore === false ? [".sccignore"] : [".gitignore", ".sccignore"];
+  const visit = (dir, rel) => {
+    for (const n of names) {
+      try { ig.add(rel, parseIgnore(fs.readFileSync(path.join(dir, n), "utf8"))); } catch { /* không có file */ }
     }
-  }
-  return acc;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) { symlinks++; continue; }
+      if (e.isDirectory()) {
+        if (e.name.startsWith(".") || IGNORE_DIRS.has(e.name)) continue;
+        if (ig.ignored(r, true)) { ignored++; continue; }
+        visit(p, r);
+      } else if (EXTS.has(path.extname(e.name).toLowerCase()) && !/\.(clean|min)\./.test(e.name)) {
+        if (ig.ignored(r, false)) { ignored++; continue; }
+        files.push(p);
+      }
+    }
+  };
+  visit(root, "");
+  return { files, ignored, symlinks };
 }
+
 function walkBak(dir, acc = []) {
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
@@ -1218,39 +1705,66 @@ function listenCancel() {
   return h;
 }
 
-async function processFiles(files, root, cfg, { dry = false, onProgress, cancel } = {}) {
+// Đường dẫn backup chưa dùng: a.js.bak, rồi a.js.1.bak, a.js.2.bak... (không bao giờ ghi đè backup cũ)
+function uniqueBackupPath(f) {
+  let p = `${f}.bak`;
+  for (let n = 1; fs.existsSync(p); n++) p = `${f}.${n}.bak`;
+  return p;
+}
+
+async function processFiles(files, root, cfg, { dry = false, onProgress, cancel, session } = {}) {
   const result = [];
   const limit = cfg.maxMB > 0 ? cfg.maxMB * 1048576 : Infinity;
   const sizes = files.map((f) => { try { return fs.statSync(f).size; } catch { return 0; } });
   const totalBytes = sizes.reduce((a, b) => a + b, 0);
+  const saveEvery = Math.max(10, Math.ceil(files.length / 20));
   let bytesDone = 0;
+  const logSkip = (f, reason) => { if (session && !dry) session.done.push({ f: path.resolve(f), status: "skipped", reason }); };
   for (let i = 0; i < files.length; i++) {
     if (cancel && cancel.cancelled) { result.cancelled = true; break; }
     const f = files[i];
     try {
       if (sizes[i] > limit) {
-        result.push({ f, skipped: `quá lớn (${fmtBytes(sizes[i])})` });
+        const skipped = `quá lớn (${fmtBytes(sizes[i])})`;
+        result.push({ f, skipped });
+        logSkip(f, skipped);
       } else {
-        const src = fs.readFileSync(f, "utf8");
-        const stats = { comments: 0 };
-        const out = stripComments(src, {
-          filename: f, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines, stats,
-        });
-        const dest = destPath(f, root, cfg);
-        if (!dry) {
-          if (cfg.output === "overwrite" && cfg.backup) fs.copyFileSync(f, `${f}.bak`);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, out);
+        const rd = readTextSafe(f);
+        if (rd.error) {
+          result.push({ f, skipped: rd.error, unsafe: true });
+          logSkip(f, rd.error);
+        } else {
+          const { out, stats, warnings, reason } = processText(rd.text, f, cfg);
+          if (reason) {
+            result.push({ f, skipped: `an toàn: ${reason}`, unsafe: true });
+            logSkip(f, `an toàn: ${reason}`);
+          } else {
+            const dest = destPath(f, root, cfg);
+            let bakPath;
+            if (!dry && !(cfg.output === "overwrite" && out === rd.text)) {
+              if (cfg.output === "overwrite" && cfg.backup) { bakPath = uniqueBackupPath(f); fs.copyFileSync(f, bakPath); }
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              writeAtomic(dest, out);
+            }
+            result.push({ f, dest, before: rd.bytes, after: Buffer.byteLength(out), comments: stats.comments, warnings });
+            if (session && !dry) {
+              session.done.push({
+                f: path.resolve(f), status: "ok", dest: path.resolve(dest), bak: bakPath ? path.resolve(bakPath) : undefined,
+                hashBefore: sha256(Buffer.from(rd.text, "utf8")), hashAfter: sha256(Buffer.from(out, "utf8")), comments: stats.comments,
+              });
+            }
+          }
         }
-        result.push({ f, dest, before: Buffer.byteLength(src), after: Buffer.byteLength(out), comments: stats.comments });
       }
     } catch (e) {
       result.push({ f, error: e.message });
     }
     bytesDone += sizes[i];
+    if (session && !dry && (i + 1) % saveEvery === 0) saveSession(session);
     if (onProgress) onProgress({ i: i + 1, n: files.length, f, bytesDone, totalBytes });
     await tick();
   }
+  if (session && !dry) { session.status = result.cancelled ? "cancelled" : "done"; saveSession(session); }
   return result;
 }
 
@@ -1271,14 +1785,15 @@ function estimate(files, cfg) {
   const sized = files.map((f) => { let s = 0; try { s = fs.statSync(f).size; } catch { /* bỏ qua */ } return [f, s]; });
   const ok = sized.filter(([, s]) => s <= limit);
   const total = ok.reduce((a, [, s]) => a + s, 0);
-  let sb = 0, sa = 0;
+  let sb = 0, sa = 0, sc = 0;
   const t0 = performance.now();
   for (const [f] of [...ok].sort((a, b) => a[1] - b[1])) {
     if (sb >= 200_000) break;
     try {
       const src = fs.readFileSync(f, "utf8");
-      const out = stripComments(src, { filename: f, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines });
-      sb += src.length; sa += out.length;
+      const st = { comments: 0 };
+      const out = stripComments(src, { filename: f, ...engineOpts(cfg), stats: st });
+      sb += src.length; sa += out.length; sc += st.comments;
     } catch { /* bỏ qua */ }
   }
   const ms = performance.now() - t0;
@@ -1286,15 +1801,38 @@ function estimate(files, cfg) {
   return {
     used: ok.length, skipped: sized.length - ok.length, total,
     estMs: (rate ? total / rate : 0) + ok.length * 3, ratio: sb ? 1 - sa / sb : 0,
+    comments: sb ? Math.round((sc / sb) * total) : 0,
   };
 }
 
+// Kiểm tra trước khi chạy: số liệu ước tính, quyền đọc/ghi, file bị ignore, symlink
+function preflight(target, cfg) {
+  const est = estimate(target.files, cfg);
+  let unreadable = 0, unwritable = 0;
+  const dirOk = new Map();
+  const canWriteDir = (d) => {
+    if (!dirOk.has(d)) { try { fs.accessSync(d, fs.constants.W_OK); dirOk.set(d, true); } catch { dirOk.set(d, false); } }
+    return dirOk.get(d);
+  };
+  for (const f of target.files.slice(0, 3000)) {
+    try { fs.accessSync(f, fs.constants.R_OK); } catch { unreadable++; continue; }
+    let ok;
+    if (cfg.output === "overwrite") { try { fs.accessSync(f, fs.constants.W_OK); ok = true; } catch { ok = false; } }
+    else if (cfg.output === "dir") ok = canWriteDir(process.cwd());
+    else ok = canWriteDir(path.dirname(f));
+    if (!ok) unwritable++;
+  }
+  const probe = target.files.slice(0, 300);
+  const risky = probe.filter((f) => probeFile(f).risky).length;
+  return { ...est, unreadable, unwritable, risky, probed: probe.length, ignored: target.ignored || 0, symlinks: target.symlinks || 0 };
+}
+
 function summarize(list) {
-  const s = { ok: 0, bad: 0, skipped: 0, before: 0, after: 0, comments: 0 };
+  const s = { ok: 0, bad: 0, skipped: 0, unsafe: 0, warn: 0, before: 0, after: 0, comments: 0 };
   for (const r of list) {
     if (r.error) s.bad++;
-    else if (r.skipped) s.skipped++;
-    else { s.ok++; s.before += r.before; s.after += r.after; s.comments += r.comments || 0; }
+    else if (r.skipped) { s.skipped++; if (r.unsafe) s.unsafe++; }
+    else { s.ok++; s.warn += (r.warnings || []).length; s.before += r.before; s.after += r.after; s.comments += r.comments || 0; }
   }
   return s;
 }
@@ -1302,10 +1840,12 @@ function summarize(list) {
 async function report(list, { dry = false, elapsed = 0, cfg = DEFAULTS } = {}) {
   const s = summarize(list);
   const frac = s.before ? 1 - s.after / s.before : 0;
-  const kind = s.bad ? "err" : s.skipped || list.cancelled ? "warn" : "ok";
+  const kind = s.bad ? "err" : s.skipped || s.warn || list.cancelled ? "warn" : "ok";
   const title = dry ? "Chạy thử hoàn tất" : list.cancelled ? "Đã hủy giữa chừng" : s.bad ? "Hoàn tất, có lỗi" : "Hoàn tất";
   const extra = [];
-  if (s.skipped) extra.push(c.yellow(`${s.skipped} file bỏ qua vì quá lớn`));
+  if (s.skipped - s.unsafe > 0) extra.push(c.yellow(`${s.skipped - s.unsafe} file bỏ qua vì quá lớn`));
+  if (s.unsafe) extra.push(c.yellow(`${s.unsafe} file bỏ qua để giữ an toàn cho code`));
+  if (s.warn) extra.push(c.yellow(`${s.warn} cảnh báo trong các file đã xử lý`));
   if (s.bad) extra.push(c.red(`${s.bad} file bị lỗi`));
   if (list.cancelled) extra.push(c.yellow("Các file còn lại chưa được xử lý"));
   if (dry) extra.push(c.gray("Chạy thử: chưa ghi file nào"));
@@ -1340,6 +1880,9 @@ async function report(list, { dry = false, elapsed = 0, cfg = DEFAULTS } = {}) {
   if (trs.length) table(head, trs, { align: wide ? ["l", "r", "r", "l"] : ["l", "l"], firstPaint: extPaint });
   for (const r of shown.filter((x) => x.error)) {
     console.log(truncate(` ${sym.err} ${tailTrunc(rel(r.f), 28)} ${c.red(r.error)}`, cols() - 1));
+  }
+  for (const r of list.filter((x) => x.unsafe).slice(0, 6)) {
+    console.log(truncate(` ${sym.warn} ${tailTrunc(rel(r.f), 28)} ${c.yellow(r.skipped)}`, cols() - 1));
   }
   if (hidden) console.log(c.gray(truncate(` … và ${hidden} file khác (hiện các file tiết kiệm nhiều nhất)`, cols() - 1)));
   if (!dry && s.ok) {
@@ -1376,9 +1919,10 @@ async function splash() {
   process.stdout.write("\x1b[?25h");
 }
 
-function mainHeader(cfg, tip) {
+function mainHeader(cfg, tip, proj = { file: null, errors: [] }) {
   const h = loadHist();
-  const modeBadge = cfg.output === "overwrite" ? " " + badge("GHI ĐÈ", "err") : "";
+  const projBadge = proj.file ? " " + badge(proj.errors.length ? ".sccrc lỗi" : ".sccrc", proj.errors.length ? "warn" : "info") : "";
+  const modeBadge = (cfg.output === "overwrite" ? " " + badge("GHI ĐÈ", "err") : "") + projBadge;
   const dot = (b) => (b ? c.green("●") : c.gray("○"));
   const vals = h.runs.slice(0, 12).reverse().map((r) => (r.before ? 1 - r.after / r.before : 0));
   const stats = `${c.bold(fmtNum(h.totals.comments))} ${c.gray("comment")}  ${c.bold(fmtBytes(h.totals.saved))} ${c.gray("tiết kiệm")}  ${c.bold(h.totals.runs)} ${c.gray("lượt")}`;
@@ -1496,8 +2040,39 @@ async function pickFiles(cfg) {
     else if (v.t === "quick") { const d = await chooseDir(cfg, "Đi tới thư mục"); if (d) dir = d; }
     else if (v.t === "file") { selected.add(v.p); return { files: [...selected], root: dir }; }
     else if (v.t === "run") return { files: [...selected], root: dir };
-    else if (v.t === "all") return { files: walk(dir), root: dir };
+    else if (v.t === "all") return { ...scanDir(dir, cfg), root: dir };
   }
+}
+
+// Duyệt từng file: xem diff rồi chọn ghi, bỏ qua, ghi hết phần còn lại hoặc dừng
+async function reviewFiles(files, cfg) {
+  const accepted = [], skippedUnsafe = [];
+  let all = false;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (all) { accepted.push(f); continue; }
+    const rd = readTextSafe(f);
+    if (rd.error) { skippedUnsafe.push(f); continue; }
+    const pt = processText(rd.text, f, cfg);
+    if (pt.reason) { skippedUnsafe.push(f); continue; }
+    if (pt.stats.comments === 0) { accepted.push(f); continue; }
+    const tag = `[${i + 1}/${files.length}]`;
+    await viewDiff(rd.text, { filename: f, ...engineOpts(cfg) }, `${tag} ${rel(f)}`);
+    const res = await menu({
+      title: `${tag} ${tailTrunc(rel(f), Math.max(10, cols() - 14))}`,
+      items: [
+        { label: "✔ Ghi file này", value: "yes" },
+        { label: "⏭ Bỏ qua file này", value: "no" },
+        { label: "⏩ Ghi tất cả file còn lại", value: "all", desc: "Không hỏi nữa cho các file còn lại" },
+        { label: "■ Dừng và hủy", value: "stop" },
+      ],
+      keys: [["↑↓", "chọn"], ["⏎", "xác nhận"]],
+    });
+    if (!res || res.item.value === "stop") return null;
+    if (res.item.value === "yes") accepted.push(f);
+    if (res.item.value === "all") { accepted.push(f); all = true; }
+  }
+  return { accepted, skippedUnsafe };
 }
 
 async function runOn(target, cfg) {
@@ -1505,16 +2080,20 @@ async function runOn(target, cfg) {
     callout("warn", "Không có file để xử lý", ["Không tìm thấy file JS, CSS hoặc HTML phù hợp."]);
     return;
   }
-  const est = estimate(target.files, cfg);
+  const est = preflight(target, cfg);
+  const rows = [
+    ["Số file", `${est.used}${est.skipped ? c.yellow(` (+${est.skipped} bỏ qua vì quá lớn)`) : ""} · ${fmtBytes(est.total)}`],
+    ["Comment", `~${fmtNum(est.comments)} (ước tính)`],
+    ["Thời gian", `~${fmtDur(est.estMs)}`],
+    ["Dự kiến giảm", `~${(est.ratio * 100).toFixed(0)}% (≈ ${fmtBytes(est.total * est.ratio)})`],
+    ["Quyền", est.unreadable || est.unwritable ? c.yellow(`${est.unreadable} không đọc được · ${est.unwritable} không ghi được`) : c.green("đọc và ghi được")],
+  ];
+  if (est.risky) rows.push(["Rủi ro", c.yellow(`${est.risky} file nhị phân hoặc không phải UTF-8 (sẽ bỏ qua)${est.probed < est.used ? `, dò ${est.probed} file đầu` : ""}`)]);
+  if (est.ignored || est.symlinks) rows.push(["Bỏ qua", c.gray(`${est.ignored} theo ignore · ${est.symlinks} symlink`)]);
+  rows.push(["Backup", cfg.output === "overwrite" ? (cfg.backup ? `${est.used} file .bak bên cạnh` : c.red("không có")) : c.gray("không cần, file gốc giữ nguyên")]);
   console.log();
-  printBox(
-    kv([
-      ["Số file", `${est.used}${est.skipped ? c.yellow(` (+${est.skipped} bỏ qua vì quá lớn)`) : ""} · ${fmtBytes(est.total)}`],
-      ["Thời gian", `~${fmtDur(est.estMs)}`],
-      ["Dự kiến giảm", `~${(est.ratio * 100).toFixed(0)}% (≈ ${fmtBytes(est.total * est.ratio)})`],
-    ]).concat(c.gray("Ước tính theo mẫu nhỏ, kết quả thật có thể lệch.")),
-    { title: "Ước tính" }
-  );
+  printBox(kv(rows).concat(c.gray("Ước tính theo mẫu nhỏ, kết quả thật có thể lệch.")), { title: "Ước tính" });
+  if (est.unwritable) callout("warn", `${est.unwritable} file sẽ không ghi được`, [c.gray("Kiểm tra quyền thư mục hoặc đổi chế độ xuất.")]);
   const danger = cfg.output === "overwrite";
   if (danger) {
     callout("warn", "Chế độ ghi đè", [
@@ -1527,6 +2106,7 @@ async function runOn(target, cfg) {
     title: `Chế độ: ${MODE_LABEL[cfg.output]}`,
     items: [
       { label: `${ic("run")} Chạy`, value: "run" },
+      { label: `${ic("diff")} Duyệt từng file trước khi ghi`, value: "review", desc: "Xem diff từng file rồi chọn ghi hoặc bỏ qua" },
       { label: `${ic("dry")} Chạy thử (không ghi file)`, value: "dry", desc: "Xem kết quả và dung lượng giảm, không thay đổi file nào" },
       { label: "Hủy", value: "cancel" },
     ],
@@ -1535,20 +2115,37 @@ async function runOn(target, cfg) {
   });
   if (!choice || choice.item.value === "cancel") { console.log(c.gray("Đã hủy.")); return; }
   const dry = choice.item.value === "dry";
+  let runFiles = target.files;
+  if (choice.item.value === "review") {
+    const rv = await reviewFiles(target.files, cfg);
+    if (!rv) { console.log(c.gray("Đã hủy.")); return false; }
+    if (rv.skippedUnsafe.length) callout("warn", `${rv.skippedUnsafe.length} file bỏ qua vì không an toàn`, rv.skippedUnsafe.slice(0, 3).map((f) => c.gray(rel(f))));
+    runFiles = rv.accepted;
+    if (!runFiles.length) { callout("info", "Không có file nào được ghi"); return false; }
+  }
 
+  const session = dry ? null : newSession(target.root, cfg, runFiles);
+  if (session) saveSession(session);
+  const { list, sum } = await executeRun(runFiles, target.root, cfg, { dry, session });
+  console.log();
+  return sum.ok ? await offerDiffs(list, cfg, dry) : false;
+}
+
+// Chạy một danh sách file với tiến trình, ghi nhật ký phiên, báo cáo và thông báo
+async function executeRun(runFiles, root, cfg, { dry = false, session = null, label = "Đang xử lý" } = {}) {
   const cancel = listenCancel();
-  console.log(c.gray(` ${dry ? "Chạy thử" : "Đang xử lý"}… nhấn q hoặc Esc để hủy.`));
+  console.log(c.gray(` ${dry ? "Chạy thử" : label}… nhấn q hoặc Esc để hủy.`));
   const t = tasks(["Quét file", "Xử lý", "Hoàn tất"]);
-  t.done(0, c.gray(`${target.files.length} file`));
+  t.done(0, c.gray(`${runFiles.length} file`));
   const t0 = Date.now();
   t.run(1, c.gray("đang bắt đầu…"));
-  const list = await processFiles(target.files, target.root, cfg, {
-    dry, cancel, onProgress: (p) => t.update(1, progressLine(p, t0)),
+  const list = await processFiles(runFiles, root, cfg, {
+    dry, cancel, session, onProgress: (p) => t.update(1, progressLine(p, t0)),
   });
   cancel.stop();
   const elapsed = Date.now() - t0;
   const sum = summarize(list);
-  if (list.cancelled) t.warn(1, c.yellow(`đã hủy sau ${list.length}/${target.files.length} file`));
+  if (list.cancelled) t.warn(1, c.yellow(`đã hủy sau ${list.length}/${runFiles.length} file`));
   else t.done(1, c.gray(`${sum.ok} file · ${sum.comments} comment`));
   if (sum.bad) t.warn(2, c.yellow(`${sum.bad} lỗi · ${fmtDur(elapsed)}`));
   else t.done(2, c.gray(fmtDur(elapsed)));
@@ -1557,11 +2154,26 @@ async function runOn(target, cfg) {
   await report(list, { dry, elapsed, cfg });
   if (!dry && sum.ok) {
     recordRun(sum, cfg);
-    addRecent(cfg, target.root);
+    addRecent(cfg, root);
   }
+  if (list.cancelled && session) callout("info", "Phiên chạy đã được lưu", [c.gray("Chọn “Tiếp tục lần chạy dở” ở menu chính để xử lý nốt các file còn lại.")]);
   notifyDone(cfg, "Strip Comments", `Xong ${sum.ok} file, giảm ${fmtBytes(sum.before - sum.after)}`, elapsed);
+  return { list, sum };
+}
+
+// Tiếp tục một phiên bị hủy hoặc bị ngắt giữa chừng, dùng đúng cấu hình của phiên đó
+async function resumeRun(session, cfg) {
+  const remaining = remainingFiles(session);
+  const rcfg = { ...cfg, ...session.cfg };
+  callout("info", "Tiếp tục lần chạy dở", [
+    c.gray(`${fmtDate(session.t)} · ${shortPath(session.root)}`),
+    c.gray(`đã xong ${session.done.length}/${session.files.length} file · còn ${remaining.length} file · chế độ: ${MODE_LABEL[rcfg.output] || rcfg.output}`),
+  ]);
   console.log();
-  return sum.ok ? await offerDiffs(list, cfg, dry) : false;
+  if (!(await confirm(`Xử lý nốt ${remaining.length} file còn lại?`))) { console.log(c.gray("Đã hủy.")); return; }
+  session.status = "running";
+  saveSession(session);
+  await executeRun(remaining, session.root, rcfg, { session, label: "Đang tiếp tục" });
 }
 
 /* ───────────── URL, clipboard, kết quả ───────────── */
@@ -1688,20 +2300,25 @@ async function offerDiffs(list, cfg, dry) {
       await pause();
       continue;
     }
-    await viewDiff(orig, { filename: r.f, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines }, rel(r.f));
+    await viewDiff(orig, { filename: r.f, ...engineOpts(cfg) }, rel(r.f));
   }
 }
 
-async function resultActions({ src, out, comments, filename, language, cfg, defName }) {
+async function resultActions({ src, out, comments, filename, language, cfg, defName, notes }) {
   const b = Buffer.byteLength(src), a = Buffer.byteLength(out);
   const frac = b ? 1 - a / b : 0;
   const lang = viewLang(language, filename, src);
-  const diffOpts = { language, filename, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines };
+  const diffOpts = { language, filename, ...engineOpts(cfg) };
   console.log();
   await animatedCallout("ok", "Đã xóa comment", (p) => [
     `giảm ${savText(frac, fmtBytes((b - a) * p))} (${(frac * 100 * p).toFixed(1)}%) · ${fmtNum(comments * p)} comment`,
     c.gray(`${fmtBytes(b)} → ${fmtBytes(a)}`),
   ]);
+  if (notes && (notes.reason || notes.warnings.length)) {
+    console.log();
+    if (notes.reason) callout("err", "Cảnh báo an toàn", [notes.reason, c.gray("Kết quả có thể thiếu dữ liệu. Hãy xem diff trước khi lưu.")]);
+    else callout("warn", `${notes.warnings.length} cảnh báo`, notes.warnings.slice(0, 4).map((w) => c.gray(fmtWarn(w))));
+  }
   console.log();
   const shareOk = IS_TERMUX && hasCmd("termux-share");
   let start = 0;
@@ -1758,9 +2375,9 @@ async function screenFolder(cfg) {
   if (!dir) return;
   console.log(c.gray(`${ic("all")} ${shortPath(dir)}`));
   const sp = spinner("Đang quét file…");
-  const files = walk(dir);
+  const scan = scanDir(dir, cfg);
   sp.stop();
-  if (!(await runOn({ files, root: dir }, cfg))) await pause();
+  if (!(await runOn({ ...scan, root: dir }, cfg))) await pause();
 }
 
 async function screenUrl(cfg) {
@@ -1806,17 +2423,14 @@ async function screenUrl(cfg) {
   }
   t.done(1, c.gray(`${fmtBytes(data.bytes)} · ${fmtDur(Date.now() - t0)}`));
   t.run(2, c.gray(data.text.length > 200_000 ? "file lớn, có thể mất vài giây…" : ""));
-  const stats = { comments: 0 };
   const t1 = Date.now();
-  const out = stripComments(data.text, {
-    language: data.lang, filename: data.name,
-    keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines, stats,
-  });
+  const pt = processText(data.text, data.name, cfg, data.lang);
+  const { out, stats } = pt;
   t.done(2, c.gray(`${stats.comments} comment · ${fmtDur(Date.now() - t1)}`));
   t.stop();
   const { name, ext } = path.parse(data.name);
   await resultActions({
-    src: data.text, out, comments: stats.comments, filename: data.name, language: data.lang, cfg,
+    src: data.text, out, comments: stats.comments, filename: data.name, language: data.lang, cfg, notes: pt,
     defName: `${name}.clean${ext || LANG_EXT[data.lang] || ".txt"}`,
   });
 }
@@ -1844,17 +2458,117 @@ async function screenPaste(cfg) {
     ],
   });
   if (!lang) return;
-  const stats = { comments: 0 };
-  const out = stripComments(src, {
-    language: lang.item.value, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines, stats,
-  });
+  const pt = processText(src, "", cfg, lang.item.value);
+  const { out, stats } = pt;
   await resultActions({
-    src, out, comments: stats.comments, filename: "", language: lang.item.value, cfg,
+    src, out, comments: stats.comments, filename: "", language: lang.item.value, cfg, notes: pt,
     defName: `clean-code${LANG_EXT[lang.item.value] || ".txt"}`,
   });
 }
 
+async function viewTextDiff(a, b, name) {
+  const d = buildTextDiff(a, b);
+  if (!d.rows.some((r) => r.k === "-" || r.k === "+")) {
+    callout("info", "Hai bản giống nhau", [c.gray(name)]);
+    await pause();
+    return;
+  }
+  await pager({
+    title: `${c.bold(` ${name} `)}${c.gray(`· đỏ: chỉ có ở backup · xanh: chỉ có ở file hiện tại${d.truncated ? ` · so ${d.maxLines} dòng đầu` : ""}`)}`,
+    total: d.rows.length,
+    getLine: (i, hx) => diffRowToString(d.rows[i], hx, cols() - 1, d.gw),
+  });
+}
+
+const stateHint = (cls) => {
+  const t = STATE_TEXT[cls.state] || cls.state;
+  return cls.state === "safe" ? c.green(t) : cls.state === "modified" ? c.red(t) : c.yellow(t);
+};
+
+async function restoreSessionFlow(s, cfg) {
+  const entries = s.done.filter((d) => d.bak);
+  const sp = spinner("Đang kiểm tra backup…");
+  const info = entries.map((e) => ({ e, cls: classifyEntry(e) }));
+  sp.stop();
+  const selected = new Set(info.filter((x) => x.cls.restorable && !x.cls.risky).map((x) => x.e.f));
+  let start = 0;
+  while (true) {
+    const items = [
+      { label: `✔ Khôi phục ${selected.size} file`, value: { t: "run" }, sticky: true, desc: "Thay file hiện tại bằng bản backup của phiên này" },
+      ...info.map((x) => ({
+        label: `${ic("restore")} ${tailTrunc(rel(x.e.f), Math.max(10, cols() - 34))}`,
+        hint: stateHint(x.cls), value: { t: "file", x }, key: x.e.f, selectable: !!x.cls.restorable,
+      })),
+      { label: "← Hủy", value: { t: "cancel" }, sticky: true },
+    ];
+    const res = await menu({
+      title: `Phiên ${fmtDate(s.t)} · ${shortPath(s.root)}`, items, selected, start,
+      keys: [["space", "tick"], ["⏎", "chi tiết"], ["esc", "hủy"]],
+    });
+    if (!res || res.item.value.t === "cancel") return;
+    start = res.index;
+    const v = res.item.value;
+    if (v.t === "file") {
+      const sub = await menu({
+        title: `${tailTrunc(rel(v.x.e.f), cols() - 8)} · ${STATE_TEXT[v.x.cls.state] || v.x.cls.state}`,
+        items: [
+          ...(v.x.cls.restorable ? [{ label: selected.has(v.x.e.f) ? "Bỏ chọn file này" : "Chọn khôi phục file này", value: "toggle" }] : []),
+          ...(v.x.cls.state !== "bak-missing" && v.x.cls.state !== "file-missing"
+            ? [{ label: `${ic("diff")} So sánh backup với file hiện tại`, value: "diff", desc: "Xem bạn đã sửa gì sau khi xử lý" }] : []),
+          { label: "← Quay lại", value: "back" },
+        ],
+        keys: [["↑↓", "chọn"], ["⏎", "xác nhận"]],
+      });
+      if (sub && sub.item.value === "toggle") { selected.has(v.x.e.f) ? selected.delete(v.x.e.f) : selected.add(v.x.e.f); }
+      if (sub && sub.item.value === "diff") {
+        try { await viewTextDiff(fs.readFileSync(v.x.e.bak, "utf8"), fs.readFileSync(v.x.e.f, "utf8"), rel(v.x.e.f)); }
+        catch (e) { fail("Không đọc được file để so sánh", e.message); await pause(); }
+      }
+      continue;
+    }
+    if (selected.size) break;
+  }
+  const risky = info.filter((x) => selected.has(x.e.f) && x.cls.risky);
+  if (risky.length) callout("warn", `${risky.length} file đã được sửa sau khi xử lý`, [c.gray("Khôi phục sẽ thay bản bạn sửa bằng backup. Hãy xem so sánh trước nếu chưa chắc.")]);
+  if (!(await confirm(`Khôi phục ${selected.size} file từ backup?`, { danger: risky.length > 0 }))) { console.log(c.gray("Đã hủy.")); return; }
+  console.log();
+  let done = 0;
+  for (const x of info.filter((i) => selected.has(i.e.f))) {
+    try {
+      copyAtomic(x.e.bak, x.e.f);
+      s.restored.push({ f: x.e.f, t: Date.now() });
+      console.log(truncate(` ${sym.ok} ${rel(x.e.f)}`, cols() - 1));
+      done++;
+    } catch (e) {
+      console.log(truncate(` ${sym.err} ${rel(x.e.f)} ${c.red(e.message)}`, cols() - 1));
+    }
+  }
+  try { saveSession(s); } catch { /* bỏ qua */ }
+  console.log();
+  callout(done === selected.size ? "ok" : "warn", `Đã khôi phục ${done}/${selected.size} file`, [c.gray("File backup (.bak) vẫn được giữ lại.")]);
+  await pause();
+}
+
 async function screenRestore(cfg) {
+  clear(); header(["Khôi phục từ backup"]); console.log();
+  const sessions = listSessions().filter((x) => x.done.some((d) => d.bak));
+  if (!sessions.length) return screenRestoreLegacy(cfg);
+  const res = await menu({
+    title: "Khôi phục từ đâu?",
+    items: [
+      ...sessions.slice(0, 10).map((x) => ({
+        label: `${ic("restore")} ${fmtDate(x.t)} · ${x.done.filter((d) => d.bak).length} file`,
+        hint: shortPath(x.root), value: x,
+      })),
+      { label: `${ic("dir")} Tìm file .bak trong một thư mục`, value: "legacy", sticky: true, desc: "Dành cho backup tạo từ phiên bản cũ" },
+    ],
+  });
+  if (!res) return;
+  if (res.item.value === "legacy") return screenRestoreLegacy(cfg);
+  return restoreSessionFlow(res.item.value, cfg);
+}
+
+async function screenRestoreLegacy(cfg) {
   clear(); header(["Khôi phục từ backup"]); console.log();
   const dir = await chooseDir(cfg, "Tìm file backup (.bak) ở đâu?");
   if (!dir) return;
@@ -1905,7 +2619,7 @@ async function screenRestore(cfg) {
   let done = 0;
   for (const f of found.filter((x) => selected.has(x.bak))) {
     try {
-      fs.copyFileSync(f.bak, f.orig);
+      copyAtomic(f.bak, f.orig);
       if (del.item.value) fs.unlinkSync(f.bak);
       console.log(truncate(` ${sym.ok} ${rel(f.orig)}`, cols() - 1));
       done++;
@@ -2090,7 +2804,7 @@ async function selfUpdate({ interactive = true } = {}) {
     const root = fs.readdirSync(tmp, { withFileTypes: true }).find((e) => e.isDirectory());
     if (!root) throw new Error("gói tải về không hợp lệ");
     const src = path.join(tmp, root.name);
-    for (const f of ["bin/cli.mjs", "src/strip.mjs", "src/ui.mjs", "src/highlight.mjs", "src/diff.mjs"]) {
+    for (const f of ["bin/cli.mjs", "src/strip.mjs", "src/safety.mjs", "src/ignore.mjs", "src/config.mjs", "src/session.mjs", "src/ui.mjs", "src/highlight.mjs", "src/diff.mjs"]) {
       const chk = spawnSync(process.execPath, ["--check", path.join(src, f)]);
       if (chk.status !== 0) throw new Error(`${f} bị lỗi cú pháp, đã hủy cập nhật`);
     }
@@ -2127,6 +2841,12 @@ async function screenSettings(cfg) {
         { heading: true, label: "XỬ LÝ" },
         { label: "Giữ comment bản quyền", hint: onoff(cfg.keepLicense), desc: "Giữ /*! … */, @license, @preserve", value: "keep" },
         { label: "Xóa mọi dòng trống", hint: onoff(cfg.removeBlankLines), desc: "Làm gọn tối đa, không còn dòng trống nào", value: "blank" },
+        { label: "Tôn trọng .gitignore", hint: onoff(cfg.useGitignore !== false), desc: "Bỏ qua file theo .gitignore và .sccignore khi quét thư mục", value: "gi" },
+        { label: "Áp dụng preset…", hint: accent("safe · balanced · aggressive · minimal"), desc: "Đặt nhanh một bộ tùy chọn có sẵn", value: "preset" },
+        { label: "Giữ nguyên số dòng", hint: onoff(cfg.preserveLines), desc: "Comment thành dòng trống, số dòng không đổi (hợp với stack trace, source map)", value: "pl" },
+        { label: "Giữ vị trí cột", hint: onoff(cfg.preserveColumns), desc: "Comment thành khoảng trắng, code không bị xê dịch", value: "pc" },
+        { label: "Chế độ an toàn", hint: onoff(cfg.safeMode), desc: "Bỏ qua file có cảnh báo (comment, chuỗi không đóng...)", value: "safe" },
+        { label: "Kiểm tra cú pháp sau khi xóa", hint: accent(VERIFY_LABEL[cfg.verify] || VERIFY_LABEL.auto), desc: "Phát hiện nếu việc xóa comment làm hỏng code .js", value: "verify" },
         { label: "Bỏ qua file lớn hơn", hint: accent(cfg.maxMB ? `${cfg.maxMB} MB` : "Không giới hạn"), desc: "Giữ máy yếu khỏi bị treo vì file khổng lồ", value: "max" },
         { heading: true, label: "XUẤT FILE" },
         { label: "Chế độ xuất", hint: accent(MODE_LABEL[cfg.output]), desc: "Enter để đổi: file mới → ghi đè → thư mục stripped", value: "mode" },
@@ -2144,6 +2864,18 @@ async function screenSettings(cfg) {
     if (v === "keep") cfg.keepLicense = !cfg.keepLicense;
     if (v === "blank") cfg.removeBlankLines = !cfg.removeBlankLines;
     if (v === "backup") cfg.backup = !cfg.backup;
+    if (v === "gi") cfg.useGitignore = cfg.useGitignore === false;
+    if (v === "preset") {
+      const r = await menu({
+        title: "Chọn preset",
+        items: Object.keys(PRESETS).map((k) => ({ label: k, hint: PRESET_DESC[k], value: k })),
+      });
+      if (r) Object.assign(cfg, PRESETS[r.item.value]);
+    }
+    if (v === "pl") cfg.preserveLines = !cfg.preserveLines;
+    if (v === "pc") cfg.preserveColumns = !cfg.preserveColumns;
+    if (v === "safe") cfg.safeMode = !cfg.safeMode;
+    if (v === "verify") cfg.verify = VERIFY_STEPS[(VERIFY_STEPS.indexOf(cfg.verify) + 1) % VERIFY_STEPS.length];
     if (v === "notify") cfg.notify = !cfg.notify;
     if (v === "max") cfg.maxMB = MAXMB_STEPS[(MAXMB_STEPS.indexOf(cfg.maxMB) + 1) % MAXMB_STEPS.length];
     if (v === "mode") cfg.output = MODES[(MODES.indexOf(cfg.output) + 1) % MODES.length];
@@ -2193,18 +2925,30 @@ async function interactive() {
     console.error("Chế độ menu cần chạy trong terminal tương tác. Dùng --help để xem cách dùng khác.");
     process.exit(1);
   }
-  const cfg = loadConfig();
-  applyConfig(cfg);
+  const gcfg = loadConfig();
+  GLOBAL_CFG = gcfg;
+  const effective = () => {
+    const proj = loadProjectConfig(process.cwd());
+    const eff = { ...gcfg, ...proj.values };
+    eff.exclude = [...(gcfg.exclude || []), ...(proj.values.exclude || [])];
+    eff.preserve = [...(gcfg.preserve || []), ...(proj.values.preserve || [])];
+    return { eff, proj };
+  };
   setTitle("Strip Comments");
   process.on("exit", () => setTitle(""));
   const tip = TIPS[Math.floor(Math.random() * TIPS.length)];
   let start = 1, first = true;
   while (true) {
+    const { eff: cfg, proj } = effective();
+    applyConfig(cfg);
     clear();
     if (first) { first = false; await splash(); clear(); }
-    mainHeader(cfg, tip);
+    mainHeader(cfg, tip, proj);
+    if (proj.errors.length) callout("warn", `${path.basename(proj.file)} không hợp lệ, đang bỏ qua`, proj.errors.slice(0, 3).map((e) => c.gray(e)));
+    const resumable = unfinishedSession();
     const all = [
       { heading: true, label: "XỬ LÝ" },
+      ...(resumable ? [{ label: `${ic("run")} Tiếp tục lần chạy dở`, hint: `${resumable.done.length}/${resumable.files.length}`, desc: `Còn ${remainingFiles(resumable).length} file chưa xử lý (${fmtDate(resumable.t)})`, value: "resume" }] : []),
       { label: `${ic("file")} Chọn file để xóa comment`, desc: "Duyệt thư mục, chọn một hoặc nhiều file", value: "files" },
       { label: `${ic("all")} Xử lý cả thư mục`, desc: "Đệ quy mọi file JS, CSS, HTML trong thư mục", value: "folder" },
       { label: `${ic("paste")} Dán code trực tiếp`, desc: "Dán code vào terminal rồi xử lý ngay", value: "paste" },
@@ -2228,86 +2972,267 @@ async function interactive() {
     if (!res || res.item.value === "exit") { console.log(gradText("Hẹn gặp lại 👋")); return; }
     start = items.indexOf(res.item) + (isCompact() ? 1 : 0);
     const v = res.item.value;
-    if (v === "files") await screenFiles(cfg);
+    if (v === "resume") { clear(); header(["Tiếp tục lần chạy dở"]); console.log(); await resumeRun(resumable, cfg); await pause(); }
+    else if (v === "files") await screenFiles(cfg);
     else if (v === "folder") await screenFolder(cfg);
     else if (v === "paste") await screenPaste(cfg);
     else if (v === "url") await screenUrl(cfg);
     else if (v === "restore") await screenRestore(cfg);
     else if (v === "history") await screenHistory();
     else if (v === "doctor") { clear(); header(["Kiểm tra môi trường"]); await doctor(); await pause(); }
-    else if (v === "settings") await screenSettings(cfg);
+    else if (v === "settings") await screenSettings(gcfg);
     else if (v === "help") await screenHelp();
     else if (v === "update") { clear(); header(["Cập nhật"]); console.log(); await selfUpdate(); await pause(); }
   }
 }
 
 /* ───────────── chế độ dòng lệnh ───────────── */
+async function readStdin() {
+  const chunks = [];
+  for await (const ch of process.stdin) chunks.push(ch);
+  return Buffer.concat(chunks);
+}
+
+async function cmdSessions(json) {
+  const list = listSessions();
+  if (json) {
+    console.log(JSON.stringify(list.map((x) => ({ id: x.id, t: x.t, root: x.root, status: x.status, files: x.files.length, done: x.done.length, restorable: x.done.filter((d) => d.bak).length }))));
+    return;
+  }
+  if (!list.length) { console.log("Chưa có phiên chạy nào."); return; }
+  for (const x of list) {
+    console.log(`${x.id}  ${fmtDate(x.t)}  ${String(x.done.length).padStart(4)}/${x.files.length} file  ${x.status.padEnd(9)} ${shortPath(x.root)}`);
+  }
+}
+
+// Khôi phục từ một phiên: chỉ khôi phục file chưa bị sửa sau khi xử lý, trừ khi có --force
+function cmdRestore(id, cfg, f) {
+  const s = findSession(id);
+  if (!s) { console.error(`✘ Không tìm thấy phiên chạy${id && id !== "last" ? ` "${id}"` : ""}. Dùng --sessions để xem danh sách.`); process.exitCode = 1; return; }
+  const rows = [];
+  let restored = 0, blocked = 0;
+  for (const e of s.done.filter((d) => d.bak)) {
+    const cls = classifyEntry(e);
+    let status;
+    if (cls.restorable && (!cls.risky || cfg.force)) {
+      try { copyAtomic(e.bak, e.f); s.restored.push({ f: e.f, t: Date.now() }); status = "restored"; restored++; }
+      catch { status = "error"; blocked++; }
+    } else if (cls.state === "already-original" || cls.state === "no-backup") status = "unchanged";
+    else { status = cls.risky ? "skipped-modified" : `skipped-${cls.state}`; blocked++; }
+    rows.push({ path: rel(e.f), status, state: cls.state });
+  }
+  try { saveSession(s); } catch { /* bỏ qua */ }
+  if (cfg._json) console.log(JSON.stringify({ session: s.id, restored, blocked, files: rows }, null, 2));
+  else if (!f.quiet) {
+    for (const r of rows) console.log(`${r.status === "restored" ? "✔" : r.status === "unchanged" ? "·" : "▲"} ${r.path}  ${r.status === "restored" ? "đã khôi phục" : STATE_TEXT[r.state] || r.state}`);
+    console.log(`\n${restored} file đã khôi phục${blocked ? `, ${blocked} file bị bỏ qua${cfg.force ? "" : " (dùng --force để khôi phục cả file đã sửa)"}` : ""}`);
+  }
+  if (blocked) process.exitCode = 2;
+}
+
+async function cmdResume(cfg, f) {
+  const s = unfinishedSession();
+  if (!s) { if (!f.quiet) console.log("Không có lần chạy dở dang nào."); return; }
+  const remaining = remainingFiles(s);
+  const rcfg = { ...cfg, ...s.cfg };
+  s.status = "running";
+  saveSession(s);
+  const t0 = Date.now();
+  const list = await processFiles(remaining, s.root, rcfg, { session: s });
+  const sum = summarize(list);
+  if (f.json) console.log(JSON.stringify(jsonReport(list, { dry: false, check: false, elapsed: Date.now() - t0, ignored: 0, symlinks: 0, code: exitCodeFor(sum, false) }), null, 2));
+  else if (!f.quiet) await report(list, { dry: false, elapsed: Date.now() - t0, cfg: rcfg });
+  if (sum.ok) recordRun(sum, rcfg);
+  process.exitCode = exitCodeFor(sum, false);
+}
+
+const EXIT_PRIORITY = { 0: 0, 3: 1, 2: 2, 1: 3 }; // lỗi > không an toàn > còn comment (--check)
+const exitCodeFor = (sum, check) => (sum.bad ? 1 : sum.unsafe ? 2 : check && sum.comments > 0 ? 3 : 0);
+
+function jsonReport(list, { dry, check, elapsed, ignored, symlinks, code }) {
+  const s = summarize(list);
+  return {
+    version: VERSION, dryRun: dry || check, check, elapsedMs: elapsed,
+    summary: {
+      files: list.length, ok: s.ok, skipped: s.skipped, unsafe: s.unsafe, errors: s.bad, warnings: s.warn,
+      comments: s.comments, bytesBefore: s.before, bytesAfter: s.after, ignored, symlinks,
+    },
+    files: list.map((r) => ({
+      path: rel(r.f),
+      status: r.error ? "error" : r.skipped ? "skipped" : "ok",
+      reason: r.error || r.skipped || undefined,
+      comments: r.comments, before: r.before, after: r.after,
+      output: r.dest && !(dry || check) ? rel(r.dest) : undefined,
+      warnings: (r.warnings || []).map((w) => ({ code: w.code, line: w.line })),
+    })),
+    exitCode: code,
+  };
+}
+
+function printCheck(list, sum) {
+  const withC = list.filter((r) => !r.error && !r.skipped && r.comments > 0);
+  for (const r of withC) console.log(`${rel(r.f)}  ${r.comments} comment`);
+  for (const r of list.filter((x) => x.error || x.unsafe)) console.error(`▲ ${rel(r.f)}  ${r.error || r.skipped}`);
+  if (withC.length) console.log(`\n${withC.length}/${list.length} file còn comment (${sum.comments} comment)`);
+  else console.log("✔ Không có comment cần xóa");
+}
+
 async function runArgs(args) {
-  // CLI không đọc chế độ xuất đã lưu trong menu, tránh ghi đè file ngoài ý muốn
-  const cfg = { ...loadConfig(), output: "suffix" };
-  const targets = [];
-  let outFile = null, lang, dry = false;
+  const global = loadConfig();
+  const proj = loadProjectConfig(process.cwd());
+  const cli = {};                 // cờ dòng lệnh: ưu tiên cao nhất
+  const targets = [], cliIgnore = [], cliPreserve = [];
+  let outFile = null, lang, filename = null, dry = false, presetName = null;
+  const f = { stdin: false, json: false, quiet: false, check: false, stdout: false, sessions: false, restore: false, resume: false };
+  let restoreId = "last";
+  const die = (msg) => { console.error(`✘ ${msg}`); process.exit(1); };
+  const need = (i, name) => { if (i >= args.length) die(`${name} cần một giá trị`); return args[i]; };
+  const num = (v, name) => { const n = Number(v); if (!Number.isFinite(n) || n < 0) die(`${name} phải là số không âm`); return n; };
+
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "-o" || a === "--out") outFile = args[++i];
-    else if (a === "--out-dir") cfg.output = "dir";
-    else if (a === "--overwrite") cfg.output = "overwrite";
-    else if (a === "--lang") lang = args[++i];
-    else if (a === "--keep-license") cfg.keepLicense = true;
-    else if (a === "--no-blank") cfg.removeBlankLines = true;
-    else if (a === "--no-backup") cfg.backup = false;
-    else if (a === "--dry-run") dry = true;
-    else if (a === "--max-mb") cfg.maxMB = Number(args[++i]) || 0;
-    else if (a === "--doctor") { applyConfig(cfg); return doctor({ interactive: false }); }
-    else if (a === "--update") { applyConfig(cfg); return selfUpdate({ interactive: false }); }
-    else if (a === "-v" || a === "--version") return console.log(VERSION);
-    else if (a === "-h" || a === "--help") return screenHelpPlain();
-    else if (a === "-i" || a === "--interactive") return interactive();
-    else targets.push(a);
+    switch (a) {
+      case "-o": case "--out": outFile = need(++i, a); break;
+      case "--out-dir": cli.output = "dir"; break;
+      case "--overwrite": cli.output = "overwrite"; break;
+      case "--lang": lang = need(++i, a); break;
+      case "--filename": filename = need(++i, a); break;
+      case "--keep-license": cli.keepLicense = true; break;
+      case "--no-blank": cli.removeBlankLines = true; break;
+      case "--no-backup": cli.backup = false; break;
+      case "--dry-run": dry = true; break;
+      case "--preserve-lines": cli.preserveLines = true; break;
+      case "--preserve-columns": cli.preserveColumns = true; break;
+      case "--safe": cli.safeMode = true; break;
+      case "--force": cli.force = true; break;
+      case "--no-verify": cli.verify = "off"; break;
+      case "--verify-full": cli.verify = "full"; break;
+      case "--safe-threshold": cli.safeThreshold = num(need(++i, a), a); break;
+      case "--shrink-warn": cli.shrinkWarn = Math.min(1, num(need(++i, a), a)); break;
+      case "--max-mb": cli.maxMB = num(need(++i, a), a); break;
+      case "--preset": presetName = need(++i, a); break;
+      case "--ignore": case "--exclude": cliIgnore.push(need(++i, a)); break;
+      case "--preserve": cliPreserve.push(need(++i, a)); break;
+      case "--no-gitignore": cli.useGitignore = false; break;
+      case "--stdin": case "-": f.stdin = true; break;
+      case "--json": f.json = true; break;
+      case "--stdout": f.stdout = true; break;
+      case "-q": case "--quiet": f.quiet = true; break;
+      case "--check": f.check = true; break;
+      case "--sessions": f.sessions = true; break;
+      case "--resume": f.resume = true; break;
+      case "--restore": f.restore = true; if (args[i + 1] && !args[i + 1].startsWith("-")) restoreId = args[++i]; break;
+      case "--doctor": applyConfig(global); return doctor({ interactive: false });
+      case "--update": applyConfig(global); return selfUpdate({ interactive: false });
+      case "-v": case "--version": return console.log(VERSION);
+      case "-h": case "--help": return screenHelpPlain();
+      case "-i": case "--interactive": return interactive();
+      default:
+        if (a.startsWith("-")) die(`Tùy chọn không hợp lệ: ${a}. Dùng --help để xem danh sách.`);
+        targets.push(a);
+    }
   }
+
+  // Thứ tự ưu tiên: dòng lệnh > preset dòng lệnh > .sccrc.json > cấu hình toàn cục > mặc định
+  if (proj.errors.length) die(`${rel(proj.file)}: ${proj.errors.join("; ")}`);
+  if (presetName && !PRESETS[presetName]) die(`Preset không hợp lệ: ${presetName} (có: ${Object.keys(PRESETS).join(", ")})`);
+  const cfg = { ...global, output: "suffix", ...proj.values, ...(presetName ? PRESETS[presetName] : {}), ...cli };
+  cfg.exclude = [...(global.exclude || []), ...(proj.values.exclude || []), ...cliIgnore];
+  cfg.preserve = [...(global.preserve || []), ...(proj.values.preserve || []), ...cliPreserve];
   applyConfig(cfg);
-  if (!targets.length) {
-    console.error("Thiếu file hoặc thư mục đầu vào. Dùng --help để xem hướng dẫn.");
-    process.exit(1);
+
+  if (f.sessions) return cmdSessions(f.json);
+  if (f.restore) return cmdRestore(restoreId, { ...cfg, _json: f.json }, f);
+  if (f.resume) return cmdResume(cfg, f);
+
+  let exit = 0;
+  const bump = (n) => { if (EXIT_PRIORITY[n] > EXIT_PRIORITY[exit]) exit = n; };
+  const finish = () => { process.exitCode = exit; };
+
+  if (!targets.length && !f.stdin) die("Thiếu file hoặc thư mục đầu vào. Dùng --help để xem hướng dẫn.");
+
+  // Xử lý một đoạn text (stdin, URL, một file in ra stdout)
+  const handleText = (name, src, language, source) => {
+    const r = processText(src, name, cfg, language);
+    const item = {
+      source, status: r.reason ? "skipped" : "ok", reason: r.reason || undefined, comments: r.stats.comments,
+      before: Buffer.byteLength(src), after: r.reason ? undefined : Buffer.byteLength(r.out),
+      warnings: r.warnings.map((w) => ({ code: w.code, line: w.line })),
+    };
+    if (r.reason) {
+      bump(2);
+      if (f.json) console.log(JSON.stringify(item));
+      else console.error(`✘ Bỏ qua ${source}: ${r.reason}. Dùng --force để vẫn xử lý.`);
+      return;
+    }
+    if (!f.quiet && !f.json) for (const w of r.warnings) console.error(`▲ ${source}: ${fmtWarn(w)}`);
+    if (f.check) {
+      if (r.stats.comments > 0) bump(3);
+      if (f.json) console.log(JSON.stringify(item));
+      else if (!f.quiet) console.log(r.stats.comments > 0 ? `${source}  ${r.stats.comments} comment` : `✔ ${source}: không có comment`);
+      return;
+    }
+    if (f.json) { item.output = r.out; console.log(JSON.stringify(item)); return; }
+    if (outFile && targets.length <= 1) writeAtomic(outFile, r.out);
+    else process.stdout.write(r.out);
+  };
+
+  if (f.stdin) {
+    const dec = decodeSafe(await readStdin());
+    if (dec.error) { console.error(`✘ stdin: ${dec.error}`); bump(2); return finish(); }
+    handleText(filename || "", dec.text, lang, "<stdin>");
+    return finish();
   }
 
   const isUrl = (t) => /^https?:\/\//i.test(t);
   if (targets.some(isUrl)) {
     for (const t of targets) {
-      let res;
       if (isUrl(t)) {
         let d;
-        try { d = await loadUrl(t); } catch (e) { console.error(`${t}: ${e.message}`); process.exit(1); }
-        res = stripComments(d.text, { language: lang || d.lang, filename: d.name, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines });
+        try { d = await loadUrl(t); } catch (e) { die(`${t}: ${e.message}`); }
+        handleText(d.name, d.text, lang || d.lang, t);
       } else {
-        res = stripComments(fs.readFileSync(t, "utf8"), { filename: t, language: lang, keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines });
+        const rd = readTextSafe(t);
+        if (rd.error) { console.error(`✘ ${t}: ${rd.error}`); bump(2); continue; }
+        handleText(t, rd.text, lang, t);
       }
-      if (outFile && targets.length === 1) fs.writeFileSync(outFile, res);
-      else process.stdout.write(res);
     }
-    return;
+    return finish();
   }
   for (const t of targets) {
-    if (!fs.existsSync(t)) { console.error(`Không tìm thấy: ${t}`); process.exit(1); }
+    if (!fs.existsSync(t)) die(`Không tìm thấy: ${t}`);
   }
 
   const single = targets.length === 1 && fs.statSync(targets[0]).isFile();
-  if (single && !dry && cfg.output !== "overwrite" && cfg.output !== "dir") {
-    const res = stripComments(fs.readFileSync(targets[0], "utf8"), {
-      filename: targets[0], language: lang,
-      keepLicense: cfg.keepLicense, removeBlankLines: cfg.removeBlankLines,
-    });
-    if (outFile) fs.writeFileSync(outFile, res);
-    else process.stdout.write(res);
-    return;
+  if (single && !dry && !f.json && !f.check && (f.stdout || (cfg.output !== "overwrite" && cfg.output !== "dir"))) {
+    const rd = readTextSafe(targets[0]);
+    if (rd.error) { console.error(`✘ ${targets[0]}: ${rd.error}`); bump(2); return finish(); }
+    handleText(targets[0], rd.text, lang, targets[0]);
+    return finish();
   }
 
-  const files = targets.flatMap((t) => (fs.statSync(t).isDirectory() ? walk(t) : [t]));
-  const root = fs.statSync(targets[0]).isDirectory() ? targets[0] : path.dirname(targets[0]);
+  const files = [];
+  let ignored = 0, symlinks = 0;
+  for (const t of targets) {
+    if (isDir(t)) { const sc = scanDir(t, cfg); files.push(...sc.files); ignored += sc.ignored; symlinks += sc.symlinks; }
+    else files.push(t);
+  }
+  const root = isDir(targets[0]) ? targets[0] : path.dirname(targets[0]);
   const t0 = Date.now();
-  const list = await processFiles(files, root, cfg, { dry });
-  const sum = await report(list, { dry, elapsed: Date.now() - t0, cfg });
-  if (!dry && sum.ok) recordRun(sum, cfg);
+  const session = dry || f.check ? null : newSession(root, cfg, files);
+  if (session) saveSession(session);
+  const list = await processFiles(files, root, cfg, { dry: dry || f.check, session });
+  const elapsed = Date.now() - t0;
+  const sum = summarize(list);
+  bump(exitCodeFor(sum, f.check));
+
+  if (f.json) console.log(JSON.stringify(jsonReport(list, { dry, check: f.check, elapsed, ignored, symlinks, code: exit }), null, 2));
+  else if (f.check) { if (!f.quiet) printCheck(list, sum); }
+  else if (!f.quiet) await report(list, { dry, elapsed, cfg });
+  else for (const r of list.filter((x) => x.error || x.unsafe)) console.error(`▲ ${rel(r.f)}  ${r.error || r.skipped}`);
+
+  if (!dry && !f.check && sum.ok) recordRun(sum, cfg);
+  finish();
 }
 
 function screenHelpPlain() {
@@ -2324,10 +3249,34 @@ Chạy không tham số để mở menu tương tác.
     --lang <js|css|scss|html>
     --keep-license       giữ /*! và @license
     --no-blank           xóa mọi dòng trống
+    --preserve <mẫu>     giữ comment chứa mẫu (vd TODO, hoặc /regex/i); lặp lại được
+    --ignore <mẫu>       bỏ qua file/thư mục theo kiểu .gitignore; lặp lại được
+    --no-gitignore       không đọc .gitignore (vẫn đọc .sccignore)
+    --preset <tên>       safe | balanced | aggressive | minimal
+    --check              chỉ kiểm tra, không sửa; thoát mã 3 nếu còn comment
+    --sessions           liệt kê các phiên chạy gần đây (kèm --json)
+    --restore [mã|last]  khôi phục từ một phiên; bỏ qua file đã sửa sau khi xử lý (--force để ghi đè)
+    --resume             tiếp tục lần chạy dở dang gần nhất
+    --stdin, -           đọc từ stdin, ghi ra stdout (dùng --lang hoặc --filename)
+    --filename <tên>     tên giả để nhận diện ngôn ngữ khi dùng --stdin
+    --stdout             in kết quả ra stdout (một file), kể cả khi cấu hình là ghi đè
+    --json               xuất báo cáo JSON, không hiện giao diện
+    -q, --quiet          không in báo cáo, chỉ in lỗi
+    --safe-threshold <n> số cảnh báo tối đa mỗi file khi dùng --safe (mặc định 0)
+    --shrink-warn <0-1>  cảnh báo khi file mất quá tỉ lệ này (mặc định 0.9)
+    --preserve-lines     giữ nguyên số dòng (comment thành dòng trống)
+    --preserve-columns   giữ vị trí cột (comment thành khoảng trắng)
+    --safe               bỏ qua file có cảnh báo (comment, chuỗi không đóng...)
+    --force              vẫn xử lý file bị đánh giá không an toàn
+    --no-verify          tắt kiểm tra cú pháp sau khi xóa
+    --verify-full        kiểm tra cả file ESM (chậm hơn)
     --doctor             kiểm tra môi trường
     --update             cập nhật bản mới từ GitHub
     -i, --interactive    mở menu
-    -v, --version`);
+    -v, --version
+
+Cấu hình dự án: đặt .sccrc.json ở thư mục dự án (xem README).
+Mã thoát: 0 thành công · 1 có lỗi · 2 có file bị bỏ qua vì không an toàn · 3 còn comment (--check)`);
 }
 
 const args = process.argv.slice(2);

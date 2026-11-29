@@ -6,10 +6,19 @@ const KEYWORDS = new Set([
 ]);
 
 const isLicense = (c, o) =>
-  o.keepLicense && (/^\/\*!/.test(c) || /@license|@preserve/.test(c));
+  (o.keepLicense && (/^\/\*!/.test(c) || /@license|@preserve/.test(c))) || !!(o._pre && o._pre.test(c));
+
+const KW_PAREN = new Set(["if", "while", "for", "with"]);
+
+// Ghi nhận cảnh báo (tối đa 20) để lớp bên trên quyết định có ghi file hay không
+function warnAt(o, code, s, pos) {
+  if (!o.warnings || o.warnings.length >= 20) return;
+  o.warnings.push({ code, line: s.slice(0, pos).split("\n").length });
+}
 
 function strip(s, o) {
   let i = 0;
+  let braceClosed = false;
   const n = s.length;
 
   // Kết quả được dựng theo từng dòng: `done` chứa các dòng đã hoàn tất,
@@ -20,6 +29,7 @@ function strip(s, o) {
     const done = [];
     let cur = "", last = "", blank = true, trail = 0;
     let depth = 0, prev = "", word = "", inId = false;
+    const parens = [];
 
     const track = (str) => {
       if (!str) return;
@@ -57,11 +67,12 @@ function strip(s, o) {
     // nếu comment nằm cuối dòng thì cắt khoảng trắng thừa phía trước.
     const eol = () => {
       let j = i;
-      while (j < n && (s[j] === " " || s[j] === "\t" || s[j] === "\r")) j++;
+      while (j < n && (s[j] === " " || s[j] === "\t")) j++;
+      const nl = s[j] === "\n" ? 1 : s[j] === "\r" && s[j + 1] === "\n" ? 2 : 0;
       if (blank) {
         if (j >= n) { newLine(); return; }
-        if (s[j] === "\n") { i = j + 1; newLine(); }
-      } else if (j >= n || s[j] === "\n") {
+        if (nl) { i = j + nl; newLine(); }
+      } else if (j >= n || nl) {
         i = j;
         if (trail) {
           cur = cur.slice(0, cur.length - trail);
@@ -87,6 +98,8 @@ function strip(s, o) {
             inId = true;
             prev = "a";
           } else {
+            if (ch === "(") parens.push(KW_PAREN.has(word));
+            if (ch === ")") { prev = parens.pop() ? "k" : ")"; word = ""; inId = false; j++; continue; }
             word = ""; inId = false; prev = ch;
           }
           j++;
@@ -99,14 +112,22 @@ function strip(s, o) {
       }
 
       if (o.line && c === "/" && d === "/" && !(o.urlGuard && (s[i - 1] === ":" || s[i - 1] === "("))) {
-        while (i < n && s[i] !== "\n") i++;
+        const start = i;
+        while (i < n && s[i] !== "\n" && !(s[i] === "\r" && s[i + 1] === "\n")) i++;
+        if (o._pre) {
+          const text = s.slice(start, i);
+          if (o._pre.test(text)) { emit(text); continue; }
+        }
         if (o.stats) o.stats.comments++;
-        eol();
+        if (o.warnings && /<\/|\/>/.test(s.slice(start, i))) warnAt(o, "markup-in-comment", s, start);
+        if (o.preserveColumns) emit(" ".repeat(i - start));
+        else if (!o.preserveLines) eol();
         continue;
       }
 
       if (c === "/" && d === "*") {
         const e = s.indexOf("*/", i + 2);
+        if (e < 0) warnAt(o, "unterminated-comment", s, i);
         const end = e < 0 ? n : e + 2;
         const comment = s.slice(i, end);
         if (isLicense(comment, o)) {
@@ -117,6 +138,13 @@ function strip(s, o) {
         i = end;
         if (o.stats) o.stats.comments++;
         const after = s[i] || "";
+        if (o.preserveColumns) { emit(comment.replace(/[^\r\n]/g, " ")); continue; }
+        if (o.preserveLines) {
+          const nls = comment.match(/\r?\n/g);
+          if (nls) emit(nls.join(""));
+          else if (/[\w$]/.test(last) && /[\w$]/.test(after)) { cur += " "; track(" "); }
+          continue;
+        }
         if (/[\w$]/.test(last) && /[\w$]/.test(after)) {
           cur += " ";
           track(" ");
@@ -133,6 +161,7 @@ function strip(s, o) {
           else if (s[j] === "\n" && !o.line) break;
           j++;
         }
+        if (s[j] !== c) warnAt(o, "unterminated-string", s, i);
         emit(s.slice(i, j + 1));
         i = j + 1;
         prev = '"'; word = ""; inId = false;
@@ -140,6 +169,7 @@ function strip(s, o) {
       }
 
       if (o.template && c === "`") {
+        const tplStart = i;
         emit("`");
         i++;
         while (i < n && s[i] !== "`") {
@@ -147,13 +177,15 @@ function strip(s, o) {
           if (s[i] === "$" && s[i + 1] === "{") {
             emit("${");
             i += 2;
+            braceClosed = false;
             emit(code(true));
-            emit("}");
+            if (braceClosed) emit("}");
             continue;
           }
           emitCh(s[i++]);
         }
-        emit("`");
+        if (i < n) emit("`");
+        else warnAt(o, "unterminated-template", s, tplStart);
         i++;
         prev = '"'; word = ""; inId = false;
         continue;
@@ -163,6 +195,7 @@ function strip(s, o) {
         const canStartRegex =
           prev === "" ||
           "(,=:[!&|?{};+-*%<>~^".includes(prev) ||
+          prev === "k" ||
           (prev === "a" && KEYWORDS.has(word));
         if (canStartRegex) {
           let j = i + 1, inClass = false;
@@ -189,7 +222,7 @@ function strip(s, o) {
       if (stopAtBrace) {
         if (c === "{") depth++;
         else if (c === "}") {
-          if (depth === 0) { i++; return done.join("") + cur; }
+          if (depth === 0) { i++; braceClosed = true; return done.join("") + cur; }
           depth--;
         }
       }
@@ -233,13 +266,20 @@ export function stripHtml(source, opts = {}) {
     }
   );
 
+  { const last = s.lastIndexOf("<!--"); if (last >= 0 && s.indexOf("-->", last + 4) < 0) warnAt(opts, "unterminated-html-comment", s, last); }
   const keep = (c) =>
-    /^<!--\[if|^<!\[endif|^<!--!/.test(c) ||
+    /^<!--\[if|^<!\[endif|^<!--!/.test(c) || !!(opts._pre && opts._pre.test(c)) ||
     (opts.keepLicense && /@license|@preserve/.test(c));
 
-  const drop = () => { if (opts.stats) opts.stats.comments++; return ""; };
-  s = s.replace(/^[ \t]*(<!--(?:(?!-->)[\s\S])*-->)[ \t]*(?:\r?\n|$)/gm, (m, c) => (keep(c) ? m : drop()));
-  s = s.replace(/<!--[\s\S]*?-->/g, (c) => (keep(c) ? c : drop()));
+  const layout = opts.preserveLines || opts.preserveColumns;
+  const drop = (text) => {
+    if (opts.stats) opts.stats.comments++;
+    if (opts.preserveColumns) return text.replace(/[^\r\n]/g, " ");
+    if (opts.preserveLines) return (text.match(/\r?\n/g) || []).join("");
+    return "";
+  };
+  if (!layout) s = s.replace(/^[ \t]*(<!--(?:(?!-->)[\s\S])*-->)[ \t]*(?:\r?\n|$)/gm, (m, c) => (keep(c) ? m : drop(c)));
+  s = s.replace(/<!--[\s\S]*?-->/g, (c) => (keep(c) ? c : drop(c)));
   return s.replace(/\u0001(\d+)\u0001/g, (_, k) => held[+k]);
 }
 
@@ -264,12 +304,28 @@ export function detectLanguage(source, filename = "") {
  * @param {{ language?: "html"|"css"|"scss"|"js", filename?: string, stats?: {comments:number},
  *           keepLicense?: boolean, removeBlankLines?: boolean }} [opts]
  */
-export function stripComments(source, opts = {}) {
+// "TODO" giữ mọi comment chứa chuỗi đó; "/regex/i" dùng biểu thức chính quy
+export function compilePreserve(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const parts = list.map((p) => {
+    const m = /^\/(.+)\/([gimsuy]*)$/.exec(p);
+    return m ? `(?:${m[1]})` : p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  });
+  try { return new RegExp(parts.join("|")); } catch { return null; }
+}
+
+export function stripComments(source, optsIn = {}) {
+  const opts = optsIn.preserve && optsIn.preserve.length ? { ...optsIn, _pre: compilePreserve(optsIn.preserve) } : optsIn;
   const lang = opts.language ?? detectLanguage(source, opts.filename);
   const fn = { html: stripHtml, css: stripCss, scss: stripScss, js: stripJs }[lang] ?? stripJs;
-  let out = fn(source, opts).replace(/[ \t]+$/gm, "");
-  if (opts.removeBlankLines) {
-    out = out.replace(/^\s*\n/gm, "").replace(/\n\s*$/, "\n");
+  const bom = source.charCodeAt(0) === 0xfeff;
+  const text = bom ? source.slice(1) : source;
+  let out = fn(text, opts).replace(/[ \t]+(?=\r?$)/gm, "");
+  if (opts.removeBlankLines && !opts.preserveLines && !opts.preserveColumns) {
+    const crlf = (text.match(/\r\n/g) || []).length;
+    const lf = (text.match(/\n/g) || []).length - crlf;
+    const nl = crlf > lf ? "\r\n" : "\n"; // theo kiểu xuống dòng chiếm đa số
+    out = out.replace(/(^|\n)(?:[ \t]*\r?\n)+/g, "$1").replace(/\s*$/, (m) => (m ? nl : ""));
   }
-  return out;
+  return bom ? "\uFEFF" + out : out;
 }

@@ -4,3 +4,4 @@ stripped/
 *.bak
 .DS_Store
 .scc-test-*
+release/

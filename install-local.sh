@@ -49,6 +49,10 @@ place() {  # tên_gốc đuôi đích bắt_buộc
 echo "Cài vào: $DEST"
 place cli mjs "$DEST/bin/cli.mjs" 1
 place strip mjs "$DEST/src/strip.mjs" 1
+place safety mjs "$DEST/src/safety.mjs" 1
+place ignore mjs "$DEST/src/ignore.mjs" 1
+place config mjs "$DEST/src/config.mjs" 1
+place session mjs "$DEST/src/session.mjs" 1
 place ui mjs "$DEST/src/ui.mjs" 1
 place highlight mjs "$DEST/src/highlight.mjs" 1
 place diff mjs "$DEST/src/diff.mjs" 1
@@ -57,12 +61,12 @@ place README md "$DEST/README.md" 0
 
 if [ "$FAIL" -ne 0 ]; then
   echo
-  echo "Hãy tải đủ 6 file (cli.mjs, strip.mjs, ui.mjs, highlight.mjs, diff.mjs, package.json) về thư mục Download,"
+  echo "Hãy tải đủ 10 file (cli.mjs, strip.mjs, safety.mjs, ignore.mjs, config.mjs, session.mjs, ui.mjs, highlight.mjs, diff.mjs, package.json) về thư mục Download,"
   echo "hoặc chạy: bash install-termux.sh /đường/dẫn/thư/mục/chứa/file"
   exit 1
 fi
 
-for f in "$DEST/bin/cli.mjs" "$DEST/src/strip.mjs" "$DEST/src/ui.mjs" "$DEST/src/highlight.mjs" "$DEST/src/diff.mjs"; do
+for f in "$DEST/bin/cli.mjs" "$DEST/src/strip.mjs" "$DEST/src/safety.mjs" "$DEST/src/ignore.mjs" "$DEST/src/config.mjs" "$DEST/src/session.mjs" "$DEST/src/ui.mjs" "$DEST/src/highlight.mjs" "$DEST/src/diff.mjs"; do
   if ! node --check "$f" 2>/dev/null; then
     echo "✘ $f bị lỗi cú pháp, có thể tải thiếu hoặc hỏng. Hãy tải lại file này."
     exit 1

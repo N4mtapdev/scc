@@ -37,7 +37,7 @@ tar -xzf "$TMP/src.tgz" -C "$TMP" || die "Gói tải về không hợp lệ."
 ROOT="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$ROOT" ] && [ -f "$ROOT/bin/cli.mjs" ] || die "Không thấy bin/cli.mjs trong gói tải về."
 
-for f in bin/cli.mjs src/strip.mjs src/ui.mjs src/highlight.mjs src/diff.mjs; do
+for f in bin/cli.mjs src/strip.mjs src/safety.mjs src/ignore.mjs src/config.mjs src/session.mjs src/ui.mjs src/highlight.mjs src/diff.mjs; do
   node --check "$ROOT/$f" 2>/dev/null || die "$f bị lỗi cú pháp, đã hủy cài đặt."
 done
 
